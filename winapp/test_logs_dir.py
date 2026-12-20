@@ -42,7 +42,7 @@ class TestFrozenLogsDir(unittest.TestCase):
         old_exe = _sys.executable
         try:
             _sys.frozen = True
-            _sys.executable = r"C:\apps\HP20\HP20上位机.exe"
+            _sys.executable = r"C:\apps\HP20\HP20-Controller.exe"
             self.assertEqual(logs.default_logs_dir(), r"C:\apps\HP20\logs")
         finally:
             if had:

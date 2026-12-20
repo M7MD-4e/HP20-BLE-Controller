@@ -1,17 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec：同一套 winapp 代码出两个 target。
+"""PyInstaller spec: one winapp code base, two targets.
 
-  dist/HP20上位机.exe   windowed（无控制台）—— 双击即用
-  dist/hp20-cli.exe     console  —— --probe / --selftest / --sim / --scan-only 能看到输出
+  dist/HP20-Controller.exe   windowed (no console): double-click to use
+  dist/hp20-cli.exe          console: --probe / --selftest / --sim / --scan-only output is visible
 
-构建（在项目根执行）：
+Build (run from the project root):
   python -m PyInstaller --noconfirm --clean packaging/hp20.spec
 
-说明：
-- 代码唯一来源是 winapp/，本文件所在目录只放入口垫片；
-- test_*.py 从不被 import，因此不会进包（构建后可查 build/*/Analysis-00.toc 核对）；
-- bleak / winrt 全部 collect_all：Windows BLE 的 winrt 投影是延迟加载的 .pyd，
-  静态分析收不全，必须显式收集，否则 exe 能启动但扫不到设备。
+Notes:
+- winapp/ is the only source of code; this folder only holds the entry shims;
+- test_*.py is never imported, so it never ends up in the package (check build/*/Analysis-00.toc after a build);
+- bleak / winrt use collect_all: the Windows BLE winrt projections are lazily loaded .pyd files
+  that static analysis misses; they must be collected explicitly, or the exe starts but finds no devices.
 """
 import os
 
@@ -23,7 +23,7 @@ _ENTRY_CLI = os.path.join(SPECPATH, "entry_cli.py")
 
 datas, binaries, hiddenimports = [], [], []
 for _pkg in ("bleak", "winrt"):
-    _d, _b, _h = collect_all(_pkg)          # 数据 + 二进制(.pyd) + 子模块
+    _d, _b, _h = collect_all(_pkg)          # data + binaries (.pyd) + submodules
     datas += _d
     binaries += _b
     hiddenimports += _h
@@ -39,7 +39,7 @@ hiddenimports = list(dict.fromkeys(hiddenimports + [
     "winrt.system",
 ]))
 
-# 测试类与打包工具本身不进包
+# test frameworks and the packaging tools themselves stay out of the package
 EXCLUDES = ["test", "unittest", "pytest", "nose2", "pip", "setuptools", "PyInstaller",
             "tkinter.test", "sqlite3"]
 
@@ -60,7 +60,7 @@ def _analysis(entry):
     )
 
 
-# ------------------------------------------------------------------ GUI（onefile, windowed）
+# ------------------------------------------------------------------ GUI (onefile, windowed)
 gui = _analysis(_ENTRY_GUI)
 gui_pyz = PYZ(gui.pure, gui.zipped_data, cipher=None)
 gui_exe = EXE(
@@ -69,14 +69,14 @@ gui_exe = EXE(
     gui.binaries,
     gui.datas,
     [],
-    name="HP20上位机",
+    name="HP20-Controller",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=False,                      # 无控制台窗口
+    console=False,                      # no console window
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -85,7 +85,7 @@ gui_exe = EXE(
     icon=None,
 )
 
-# ------------------------------------------------------------------ CLI（onefile, console）
+# ------------------------------------------------------------------ CLI (onefile, console)
 cli = _analysis(_ENTRY_CLI)
 cli_pyz = PYZ(cli.pure, cli.zipped_data, cipher=None)
 cli_exe = EXE(

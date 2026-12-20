@@ -1,6 +1,6 @@
-"""打包入口：CLI（console，能看到输出）。
+"""Packaging entry point: CLI (console, output is visible).
 
-给 `--probe` / `--selftest` / `--sim` / `--scan-only` 用；与 GUI 同一套 winapp 代码。
+For `--probe` / `--selftest` / `--sim` / `--scan-only`; same winapp code as the GUI.
 """
 import os
 import sys

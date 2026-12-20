@@ -75,8 +75,6 @@ class TestSourceIsTranslated(unittest.TestCase):
         ("test_reliability.py", 'startswith("简洁")'),
         # asserts the Chinese text survives the BOM when --lang zh is active
         ("test_logs.py", '"维修"'),
-        # packaged exe file name from packaging/hp20.spec
-        ("test_logs_dir.py", "HP20上位机.exe"),
     }
 
     def test_no_chinese_outside_i18n(self):
