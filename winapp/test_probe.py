@@ -1,4 +1,4 @@
-"""--probe：无 GUI 真机只读自检 —— 断言只读性质与输出。"""
+"""--probe: read-only check of a real device without the GUI; asserts that it is read-only and checks its output."""
 import asyncio
 import unittest
 
@@ -14,7 +14,7 @@ WRITE_CMDS = {hc.CMD_SET_THERMOSTAT, hc.CMD_SET_PREHEAT, hc.CMD_SET_REFLOW,
 
 
 class RecordingSim(SimTransport):
-    """记录发出去的每个 cmd，用于断言 --probe 只读。"""
+    """Records every cmd sent, to assert that --probe is read-only."""
 
     def __init__(self, **kw):
         super().__init__(**kw)
@@ -53,31 +53,31 @@ class TestProbeReadOnly(ProbeCase):
         self.assertIn("HP20", text)
         self.assertIn("0x0209", text)
         self.assertIn("[66, 200, 300, 0]", text)
-        self.assertIn("供电 140W", text)
-        self.assertIn("输入 27.8V", text)
+        self.assertIn("supply 140W", text)
+        self.assertIn("input 27.8V", text)
         self.assertIn("[150, 120, 180, 90, 260, 60, 80, 300]", text)
         self.assertIn("[100, 120, 80, 120, 80, 120, 260, 120]", text)
         self.assertIn("'HP20'", text)
-        self.assertIn("状态帧：RX DF 09 02 0A", text)
+        self.assertIn("Status frame: RX DF 09 02 0A", text)
         self.assertIn("polling=True", text)
 
     async def test_never_sends_write_commands(self):
         _code, _lines, transport = await self.run_probe()
-        self.assertTrue(transport.cmds, "应该发过请求")
+        self.assertTrue(transport.cmds, "requests should have been sent")
         self.assertFalse(WRITE_CMDS & set(transport.cmds),
-                         f"只读探测发了写命令: {sorted(set(transport.cmds))}")
+                         f"the read-only probe sent write commands: {sorted(set(transport.cmds))}")
         self.assertTrue(set(transport.cmds) <= READ_ONLY_CMDS,
-                        f"出现未知命令: {sorted(set(transport.cmds) - READ_ONLY_CMDS)}")
-        # 也断言设备侧计数：只收到读类请求
+                        f"unknown commands appeared: {sorted(set(transport.cmds) - READ_ONLY_CMDS)}")
+        # also assert the device-side counters: only read requests arrived
         self.assertGreater(transport.core.rx_frames, 0)
 
     async def test_no_status_frame_reported(self):
         opts = self.make_opts()
-        opts.poll = 3600.0          # 把轮询周期拉长到等于不轮询
+        opts.poll = 3600.0          # stretch the poll period until it's effectively no polling
         self.STATUS_TIMEOUT = 0.3
         code, lines, _t = await self.run_probe(opts)
         self.assertEqual(code, 1)
-        self.assertIn("状态帧：0.3s 内没收到", "\n".join(lines))
+        self.assertIn("Status frame: none received within 0.3s", "\n".join(lines))
 
 
 class TestProbeNotConnected(ProbeCase):
@@ -88,9 +88,9 @@ class TestProbeNotConnected(ProbeCase):
         code, lines, transport = await self.run_probe(opts)
         text = "\n".join(lines)
         self.assertEqual(code, 2, text)
-        self.assertIn("连接失败", text)
-        self.assertIn("设备未广播", text)
-        self.assertIn("退出码 2", text)
+        self.assertIn("Connection failed", text)
+        self.assertIn("Device not advertising", text)
+        self.assertIn("Exit code 2", text)
         self.assertFalse(WRITE_CMDS & set(transport.cmds))
 
 

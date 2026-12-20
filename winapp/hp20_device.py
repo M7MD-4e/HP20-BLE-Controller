@@ -1,10 +1,10 @@
-"""HP20 设备层：识别、单命令在途的事务、节流写、暂停式轮询、超时。
+"""HP20 device layer: identification, one-command-in-flight transactions, throttled writes, pausable polling, timeouts.
 
-时序常量全部来自 docs/hp20_protocol.md §8 的反汇编证据：
-  轮询 125 ms / 应答超时 1000 ms / 等待粒度 10 ms / 写间隔 15 ms /
-  单命令在途（忙则拒绝）/ 写命令先暂停轮询 / 连接后延时 1 s 再握手。
+All timing constants come from the disassembly evidence in docs/hp20_protocol.md §8:
+  polling 125 ms / reply timeout 1000 ms / wait granularity 10 ms / write gap 15 ms /
+  one command in flight (reject when busy) / pause polling before a write / wait 1 s after connecting before the handshake.
 
-所有协程跑在 transport.AsyncRunner 的 IO 线程；回调也在该线程触发，UI 需自行投递。
+All coroutines run in transport.AsyncRunner's IO thread; callbacks also fire in that thread, so the UI must hand them over itself.
 """
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ from typing import Callable
 
 import framing
 import hp20_commands as hc
+from i18n import t
 from transport import Transport
 
-_BUSY_TEXT = "指令任务繁忙，拒绝重复调用"
+# The official APP's own "busy" message (i18n key device.busy), shown when a second user command arrives
 
 
 @dataclass
@@ -36,11 +37,11 @@ class DeviceStats:
     busy_rejects: int = 0
     bad_status: int = 0
     empty_acks: int = 0
-    stale_replies: int = 0      # S2：被丢弃的迟到应答数（不进 __str__，避免改日志格式）
+    stale_replies: int = 0      # S2: late replies that were discarded (not in __str__, to keep the log format unchanged)
 
     def __str__(self) -> str:
-        return (f"TX {self.tx_frames} / RX {self.rx_frames} / 超时 {self.timeouts} / "
-                f"重试 {self.retries} / 忙拒 {self.busy_rejects} / 空应答 {self.empty_acks}")
+        return t("device.stats", tx=self.tx_frames, rx=self.rx_frames, timeouts=self.timeouts,
+                 retries=self.retries, busy=self.busy_rejects, empty=self.empty_acks)
 
 
 class Hp20Device:
@@ -59,18 +60,18 @@ class Hp20Device:
         self.write_gap = write_gap
         self.poll_interval = poll_interval
         self.retries = retries
-        # 默认关闭：W2 在计时状态下每秒都变，旧实现"W2 变化就补读 0x04+0x0C"会每秒发两条
-        # 参数读命令并弹一次提示，直接把界面拖卡。需要的话只按「mode 变化」触发，且静默。
-        # 默认关闭：W2 在计时状态下每秒都变，"W2 变化就补读 0x04+0x0C"会每秒发两条参数
-        # 读命令并弹一次提示，直接把界面拖卡（L 阶段用户反馈的 bug）。
-        # 需要时只按「mode 变化」触发，且内部读取静默、不进界面提示区。
+        # Off by default: W2 changes every second while the timer runs; the old "re-read 0x04+0x0C whenever W2 changes"
+        # sent two parameter reads per second and showed a hint each time, dragging the UI down. If needed, trigger only on "mode change", silently.
+        # Off by default: W2 changes every second while the timer runs; "re-read 0x04+0x0C whenever W2 changes" sent two parameter
+        # reads per second and showed a hint each time, dragging the UI down (bug reported by the user in phase L).
+        # When needed, trigger only on "mode change", and the internal reads stay silent (nothing in the UI hint area).
         self.auto_refresh_params = auto_refresh_params
-        # 真机写命令的应答带 1 字节 payload，空 payload 视为异常应答
+        # The real device's write-command replies carry a 1-byte payload; an empty payload counts as an abnormal reply
         self.require_nonempty_ack = require_nonempty_ack
-        # None = 用协议常量；测试/重连可注入更短的值
+        # None = use the protocol constant; tests/reconnects can inject a shorter value
         self.handshake_delay = handshake_delay
 
-        # 回调（都在 IO 线程触发）
+        # callbacks (all fire in the IO thread)
         self.on_frame: Callable[[str, bytes], None] | None = None
         self.on_status: Callable[[hc.RealtimeStatus], None] | None = None
         self.on_params: Callable[[str, object, bool], None] | None = None
@@ -92,32 +93,32 @@ class Hp20Device:
         self._inbox: list[framing.Frame] = []
         self._tasks: list[asyncio.Task] = []
         self._running = False
-        self._lock = asyncio.Lock()        # 事务槽：所有收发串行
-        self._cmd_inflight = False         # 有用户命令在途（App 的 field_4b 忙标志）
+        self._lock = asyncio.Lock()        # transaction slot: all send/receive is serialised
+        self._cmd_inflight = False         # a user command is in flight (the App's field_4b busy flag)
         self._poll_paused = False
         self._blocked = False
         self._refresh_pending = False
         self._refresh_attempts = 0
-        # open() 的失败原因（"" / "no_reply" / "not_hp20"）；--probe 靠它区分退出码 1/2
+        # why open() failed ("" / "no_reply" / "not_hp20"); --probe uses it to choose exit code 1 or 2
         self.open_failure = ""
-        # S2 欠账表：cmd -> 欠账过期时刻。协议帧没有序号，只能靠「哪条请求超时过」来
-        # 识别下一次同 cmd 的帧是不是它的迟到应答。每 cmd 至多欠一条，避免欠账叠加。
+        # S2 "owed replies" table: cmd -> expiry time. Protocol frames have no sequence number, so the only way to tell whether
+        # the next frame for the same cmd is a late reply is "which request timed out". At most one owed reply per cmd, so they never stack up.
         self._stale: dict[int, float] = {}
         self._last_mode: int | None = None
-        # 轮询按绝对时刻调度（对齐 App 的 Timer.periodic(125ms)）；改间隔时用它立刻醒来
+        # Polling is scheduled on absolute times (matching the App's Timer.periodic(125ms)); used to wake up at once when the interval changes
         self._interval_event = asyncio.Event()
         self._last_write = 0.0
 
-    # ---------------------------------------------------------------- 生命周期
+    # ---------------------------------------------------------------- lifecycle
     async def open(self, handshake_delay: float | None = None) -> bool:
-        """握手识别并启动轮询；返回**是否真的识别成功**。
+        """Handshake/identify and start polling; returns **whether identification really succeeded**.
 
-        返回 False 时上层绝不能再判 CONNECTED（P0「假连接成功」）。失败原因留在
-        self.open_failure 里（"no_reply" / "not_hp20"），供 --probe 区分退出码 1/2。
+        When it returns False the upper layer must never report CONNECTED (P0 "fake connection success"). The reason stays in
+        self.open_failure ("no_reply" / "not_hp20") so --probe can choose exit code 1 or 2.
         """
         if self._running:
             return self.identified and bool(self.hp20)
-        # 上一次连错设备会置 _blocked；不复位的话换回真机也「显示识别成功、命令全被静默丢弃」
+        # Connecting to the wrong device last time sets _blocked; without resetting it, switching back to the real device would "show identified but silently drop every command"
         self._blocked = False
         self.identified = False
         self.info = None
@@ -134,16 +135,16 @@ class Hp20Device:
         delay = (self.handshake_delay if handshake_delay is None else handshake_delay)
         delay = hc.POST_CONNECT_DELAY_S if delay is None else delay
         if delay > 0:
-            await asyncio.sleep(delay)      # App: connect → 1s → discover/subscribe → 1s → 握手
+            await asyncio.sleep(delay)      # App: connect -> 1s -> discover/subscribe -> 1s -> handshake
         info = await self.identify()
         if info is None or not info.is_hp20:
             self.open_failure = "no_reply" if info is None else "not_hp20"
-            self._system("未启动轮询：" + ("识别命令 0x00 无应答" if info is None else
-                                          f"{info.device_type} 不是 HP20"))
+            self._system(t("device.poll_not_started", reason=(t("device.no_ident_reply") if info is None else
+                                          t("device.not_hp20_type", type=info.device_type))))
             return False
         loop = asyncio.get_running_loop()
         self._tasks = [loop.create_task(self._poller(), name="hp20-poller")]
-        self._system(f"轮询已启动（{self.poll_interval * 1000:.0f} ms）")
+        self._system(t("device.poll_started", ms=f"{self.poll_interval * 1000:.0f}"))
         return True
 
     async def close(self) -> None:
@@ -156,78 +157,77 @@ class Hp20Device:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
         self._tasks = []
-        self._fail_pending("已关闭", cancel=True)
+        self._fail_pending("closed", cancel=True)
         self.transport.on_data = None
         self.transport.on_disconnect = None
 
     @property
     def polling(self) -> bool:
-        """轮询任务是否在跑（connect 成功后应为 True）。"""
+        """Whether the polling task is running (should be True after a successful connect)."""
         return any(not t.done() for t in self._tasks)
 
     @property
     def dropped_frames(self) -> int:
-        """解析器丢掉的字节/坏帧数（诊断面板的「丢帧」）。"""
+        """Bytes/bad frames dropped by the parser (the "Dropped" count in the diagnostics panel)."""
         return self._parser.dropped + self._parser.bad_lrc
 
     @property
     def last_status(self) -> hc.RealtimeStatus | None:
-        """最近一帧实时状态（别名，方便外部探针取用）。"""
+        """Latest live status (alias, for external probes)."""
         return self.status
 
-    # ---------------------------------------------------------------- 识别
+    # ---------------------------------------------------------------- identification
     async def identify(self) -> DeviceInfo | None:
         frame = await self.request_frame(
             hc.frame_identify(dev_id=self.dev_id, family=self.family),
-            hc.CMD_IDENTIFY, "识别/读型号", pause_poll=False)
+            hc.CMD_IDENTIFY, t("cmd.identify"), pause_poll=False)
         if frame is None:
-            self._system("识别失败：命令 0x00 无应答")
+            self._system(t("device.ident_no_reply"))
             self.identified = False
             return None
         if len(frame.payload) < 2:
-            self._system(f"识别失败：应答 payload 不足 2 字节（{frame.hex()}）")
+            self._system(t("device.ident_short", hex=frame.hex()))
             self.identified = False
             return None
         if frame.dev_header != hc.DEV_HEADER:
-            # 真机识别应答的设备头是 FF FF，型号只看 payload 前两字节
-            self._system(f"握手应答设备头 0x{frame.dev_header:04X}，"
-                         f"型号按 payload {framing.to_hex(frame.payload[:2])} 判定")
+            # The real device's identify reply has device header FF FF; the model is read only from the first two payload bytes
+            self._system(t("device.ident_header", header=f"{frame.dev_header:04X}",
+                           payload=framing.to_hex(frame.payload[:2])))
         header = frame.payload[0] | (frame.payload[1] << 8)
         is_hp20 = header == hc.DEV_HEADER
-        info = DeviceInfo(header, hc.DEV_TYPES.get(header, f"未知(0x{header:04X})"), is_hp20)
+        info = DeviceInfo(header, hc.DEV_TYPES.get(header, t("device.unknown_type", header=f"{header:04X}")), is_hp20)
         self.info, self.identified, self.hp20 = info, True, is_hp20
         if is_hp20:
-            self._system(f"设备识别成功：{info.device_type} (0x{header:04X})")
+            self._system(t("device.ident_ok", type=info.device_type, header=f"{header:04X}"))
         else:
             self._blocked = True
-            self._system(f"设备识别：{info.device_type} (0x{header:04X}) —— 非 HP20，"
-                         f"已停止发送任何命令")
+            self._system(t("device.ident_not_hp20", type=info.device_type, header=f"{header:04X}"))
         cb = self.on_identified
         if cb is not None:
             cb(info)
         return info
 
-    # ---------------------------------------------------------------- 事务原语
+    # ---------------------------------------------------------------- transaction primitives
     async def request(self, cmd: int, payload: bytes = b"", description: str = "", *,
                       pause_poll: bool = True, internal: bool = False,
                       raw: bytes | None = None) -> framing.Frame | None:
-        """一次完整事务：串行 + 节流 + 等应答。返回应答帧或 None。
+        """One complete transaction: serialised + throttled + wait for the reply. Returns the reply frame or None.
 
-        优先级分层（与 App 的 runWithRealDataPaused 一致）：
-        - 用户命令：先暂停轮询、再占用事务槽；只有「已有别的用户命令在途」才忙拒
-          （App 的 "指令任务繁忙，拒绝重复调用"），不会因为轮询恰好在跑而失败；
-        - 轮询(internal)：有任何在途事务/暂停请求就静默跳过这一次。
+        Priority layers (same as the App's runWithRealDataPaused):
+        - User commands: pause polling first, then take the transaction slot; reject as busy only if "another user command is already in flight"
+          (the App's "busy, duplicate call rejected"); never fails just because a poll happens to be running;
+        - Polling (internal): silently skip this round if any transaction is in flight or a pause is requested.
         """
         if self._blocked:
             if cmd != hc.CMD_IDENTIFY:
-                self._system(f"非 HP20 设备，忽略命令 0x{cmd:02X}")
+                self._system(t("device.ignore_not_hp20", cmd=f"{cmd:02X}"))
             return None
         if internal:
             if self._cmd_inflight or self._poll_paused or self._lock.locked():
                 return None
         elif self._cmd_inflight:
             self.stats.busy_rejects += 1
-            self._system(f"{_BUSY_TEXT}: {description or f'0x{cmd:02X}'}")
+            self._system(t("device.busy", what=description or f"0x{cmd:02X}"))
             return None
         else:
             self._cmd_inflight = True
@@ -247,11 +247,11 @@ class Hp20Device:
     async def request_frame(self, frame: bytes, cmd: int, description: str, *,
                             pause_poll: bool = True,
                             internal: bool = False) -> framing.Frame | None:
-        """用 hp20_commands.frame_* 组好的帧发一次事务（组帧时已做入参校验）。
+        """Send one transaction with a frame built by hp20_commands.frame_* (arguments were validated while building it).
 
-        设备层不再手拼 payload：同一份协议布局只保留 hc.frame_* 一处真源，
-        入参校验（index ≤ 4、channel ≤ 3、8 个 u16、名字 20 字节）随之复活，
-        非法入参在**发帧之前**就抛 ValueError，而不是悄悄发出怪帧。
+        The device layer no longer builds payloads by hand: each protocol layout has a single source, hc.frame_*, and with
+        it the argument checks came back (index <= 4, channel <= 3, 8 u16 values, 20-byte name): invalid arguments raise
+        ValueError **before a frame is sent**, instead of quietly sending a strange frame.
         """
         return await self.request(cmd, b"", description, pause_poll=pause_poll,
                                   internal=internal, raw=bytes(frame))
@@ -265,9 +265,9 @@ class Hp20Device:
                 await asyncio.sleep(gap)
             data = raw if raw is not None else framing.build_frame(
                 cmd, payload, dev_id=self.dev_id, family=self.family)
-            self._drop_inbox(cmd)      # 清掉同 cmd 的陈旧应答，保证配对不串号
-            # TX 日志事件仍在写之前发：模拟设备会在 write() 内就回帧，否则日志会 RX 在前。
-            # 但**计数**必须等写成功 —— 写失败还记一帧，收发统计就成了唯一物证的谎。
+            self._drop_inbox(cmd)      # clear stale replies for the same cmd so pairing never mixes them up
+            # The TX log event is still emitted before the write: the simulator replies inside write(), otherwise the log would show RX first.
+            # But the **count** must wait until the write succeeds; counting a frame whose write failed would make the stats, our only evidence, lie.
             self._emit_frame("TX", data)
             await self.transport.write(data)
             self.stats.tx_frames += 1
@@ -277,7 +277,7 @@ class Hp20Device:
                 if (self.require_nonempty_ack and cmd != hc.CMD_IDENTIFY
                         and len(reply.payload) < hc.ACK_MIN_PAYLOAD):
                     self.stats.empty_acks += 1
-                    self._system(f"应答 payload 为空（cmd 0x{cmd:02X}）：{description} 按失败处理")
+                    self._system(t("device.empty_ack", cmd=f"{cmd:02X}", what=description))
                     if attempt + 1 >= attempts:
                         return None
                     continue
@@ -285,29 +285,29 @@ class Hp20Device:
             self.stats.timeouts += 1
             if attempt + 1 < attempts:
                 self.stats.retries += 1
-                self._system(f"应答超时，重试 {attempt + 1}/{attempts - 1}：{description}")
+                self._system(t("device.timeout_retry", n=attempt + 1, total=attempts - 1, what=description))
             else:
-                # 彻底放弃这条请求：它的应答迟早还会落进 inbox，记欠账让下一次丢弃它。
-                # 重试期间不记 —— 那时同 cmd 的下一帧更可能是重试自己换来的应答。
+                # Give up on this request for good: its reply will land in the inbox sooner or later; record it as owed so the next one discards it.
+                # Not recorded during retries: then the next frame for the same cmd is more likely the reply to the retry itself.
                 self._arm_stale(cmd)
-                self._system(f"应答超时 {self.timeout * 1000:.0f} ms：{description}")
+                self._system(t("device.timeout", ms=f"{self.timeout * 1000:.0f}", what=description))
         return None
 
     async def _await_response(self, cmd: int) -> framing.Frame | None:
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
-            await asyncio.sleep(self.tick)        # 10 ms 等待粒度（App 用 Timer.periodic）
+            await asyncio.sleep(self.tick)        # 10 ms wait granularity (the App uses Timer.periodic)
             frame = self._take_current(cmd)
             if frame is not None:
                 return frame
         return self._take_current(cmd)
 
     def _take_current(self, cmd: int) -> framing.Frame | None:
-        """取**本次请求**的应答；先丢掉迟到应答再继续找（S2）。
+        """Take the reply to **this request**; discard late replies first and keep looking (S2).
 
-        协议帧没有序号字段，配对键只有 cmd 一个字节。上一次请求超时后我们放弃了它的
-        应答，那条应答迟早还会落进 inbox，却带着上一轮的数据 —— 它绝不能顶替本次请求，
-        否则界面永远显示上一次的温度（数据系统性差一拍）。
+        Protocol frames have no sequence field; the only pairing key is the cmd byte. After the previous request timed out we gave up
+        on its reply, but that reply will still land in the inbox sooner or later, carrying the previous round's data. It must never stand in for
+        this request, or the UI would always show the previous temperature (data systematically one step behind).
         """
         while True:
             frame = self._take(cmd)
@@ -317,51 +317,51 @@ class Hp20Device:
                 return frame
 
     def _arm_stale(self, cmd: int) -> None:
-        """记下「这条请求的应答还欠着」：同 cmd 的下一帧先当迟到应答丢掉。
+        """Record "the reply to this request is still owed": the next frame for the same cmd is first discarded as a late reply.
 
-        每 cmd 至多欠一条（不叠加），且只在一个应答窗口内有效 —— 再晚的帧与本次请求
-        在协议上已经无法区分了。代价是：若那条应答真的丢了，本次请求会白等一帧；
-        这比「静默返回上一轮的数据」便宜得多。
+        At most one owed reply per cmd (they don't stack), valid only within one reply window; frames arriving even later can no
+        longer be told apart from this request at the protocol level. The cost: if that reply really was lost, this request waits one frame for nothing;
+        that is far cheaper than "silently returning the previous round's data".
         """
         if cmd not in self._stale:
             self._stale[cmd] = time.monotonic() + self.timeout
 
     def _consume_stale(self, cmd: int) -> bool:
-        """这一帧是上次超时请求的迟到应答吗？是则消费欠账并返回 True。"""
+        """Is this frame the late reply to a request that timed out? If so, consume the owed entry and return True."""
         expiry = self._stale.pop(cmd, None)
         if expiry is None:
             return False
         if time.monotonic() >= expiry:
-            return False                     # 欠账过期：那条应答大概永远不来了
+            return False                     # owed entry expired: that reply probably will never come
         self.stats.stale_replies += 1
-        self._system(f"丢弃 cmd 0x{cmd:02X} 的迟到应答（上一条请求已超时，不能顶替本次）")
+        self._system(t("device.stale_dropped", cmd=f"{cmd:02X}"))
         return True
 
-    # ---------------------------------------------------------------- 命令
+    # ---------------------------------------------------------------- commands
     async def poll_once(self) -> bool:
         return await self.request_frame(
             hc.frame_realtime(dev_id=self.dev_id, family=self.family),
-            hc.CMD_REALTIME, "读实时状态", pause_poll=False, internal=True) is not None
+            hc.CMD_REALTIME, t("cmd.realtime"), pause_poll=False, internal=True) is not None
 
     async def set_thermostat(self, index: int, temp_c: int) -> bool:
-        what = "T5 目标温度" if index == hc.TARGET_INDEX else f"T{index + 1}"
+        what = t("device.t5_target") if index == hc.TARGET_INDEX else f"T{index + 1}"
         frame = hc.frame_set_thermostat(index, temp_c, dev_id=self.dev_id,
                                         family=self.family)
         return await self.request_frame(frame, hc.CMD_SET_THERMOSTAT,
-                                        f"设置{what} {temp_c}℃") is not None
+                                        t("device.set_temp", what=what, temp=temp_c)) is not None
 
     async def set_preheat(self, channel: int) -> bool:
         return await self.request_frame(
             hc.frame_set_preheat(channel, dev_id=self.dev_id, family=self.family),
-            hc.CMD_SET_PREHEAT, f"启动预热通道 T{channel + 1}") is not None
+            hc.CMD_SET_PREHEAT, t("device.start_channel", n=channel + 1)) is not None
 
     async def start_heating(self, channel: int, target_c: int | None = None) -> bool:
-        """开始加热：**先** 0x05 [挡位]，需要自定义目标时**再**补 0x03 index=4。
+        """Start heating: **first** 0x05 [channel], then, if a custom target is wanted, 0x03 index=4.
 
-        真机实测（H 阶段）：0x05 [ch] 会把目标温度改写成该挡位的预设值，
-        所以自定义目标必须在选挡位**之后**下发，否则会被预设覆盖掉（用户输入被吞）。
-        target_c=None 表示直接用挡位预设，不再发第二条帧。
-        两次事务各自遵守 15 ms 写间隔 + 单命令在途。
+        Measured on the real device (phase H): 0x05 [ch] overwrites the target with that channel's preset, so a custom
+        target must be sent **after** selecting the channel, or the preset overwrites it (the user's input gets swallowed).
+        target_c=None means use the channel preset directly; no second frame is sent.
+        Both transactions keep the 15 ms write gap + one command in flight.
         """
         if not await self.set_preheat(channel):
             return False
@@ -369,11 +369,11 @@ class Hp20Device:
             return True
         preset = self._preset_of(channel)
         if preset is not None and int(target_c) == int(preset):
-            self._system(f"目标 {target_c}℃ 与 T{channel + 1} 预设相同，无需覆盖")
+            self._system(t("device.target_same", temp=target_c, n=channel + 1))
             return True
-        self._system(f"下发自定义目标 {target_c}℃（0x05 已把目标设为 T{channel + 1} "
-                     f"预设 {preset}℃）" if preset is not None else
-                     f"下发自定义目标 {target_c}℃（0x05 已选挡位 T{channel + 1}）")
+        self._system(t("device.custom_target_preset", temp=target_c, n=channel + 1, preset=preset)
+                     if preset is not None else
+                     t("device.custom_target", temp=target_c, n=channel + 1))
         return await self.set_thermostat(hc.TARGET_INDEX, target_c)
 
     def _preset_of(self, channel: int) -> int | None:
@@ -382,25 +382,25 @@ class Hp20Device:
         return int(self.presets[channel])
 
     async def stop_heating(self) -> bool:
-        """停止加热（默认路径）：发 0x05 [3] 选 T4 停止通道。
+        """Stop heating (default path): send 0x05 [3] to select the T4 stop channel.
 
-        官方 APP 只有 T1/T2/T3 三个挡位；T4 是隐藏的第 4 挡、预设固定 0℃。
-        真机实测：选 T4 -> 目标温度变 0℃ -> 停止加热，设备面板显示 T3。
-        帧字节 AF 09 02 05 01 03 3D（与 A1 JSON 的「启动 T4」示例一致）。
-        物理面板按钮仍是最终保障。
+        The official APP has only three channels, T1/T2/T3; T4 is a hidden fourth channel with its preset fixed at 0℃.
+        Measured on the real device: select T4 -> target becomes 0℃ -> heating stops, and the device panel shows T3.
+        Frame bytes AF 09 02 05 01 03 3D (matches the "start T4" example in the A1 JSON).
+        The physical panel button remains the final safeguard.
         """
-        self._system("停止加热：选 T4 停止通道（0x05 [3]，等价官方 APP 的停止，面板会显示 T3）")
+        self._system(t("device.stop_t4"))
         return await self.set_preheat(hc.STOP_CHANNEL)
 
     async def stop_heating_by_target(self) -> bool:
-        """停止加热（备用路径）：把 T5 目标温度设成 0℃（0x03 index=4）。"""
-        self._system("停止加热（备用）：目标温度置 0（0x03 index=4）")
+        """Stop heating (fallback path): set the T5 target temperature to 0℃ (0x03 index=4)."""
+        self._system(t("device.stop_fallback"))
         return await self.set_thermostat(hc.TARGET_INDEX, hc.STOP_TARGET_TEMP)
 
     async def read_presets(self, internal: bool = False) -> list[int] | None:
         frame = await self.request_frame(
             hc.frame_get_thermostat(dev_id=self.dev_id, family=self.family),
-            hc.CMD_GET_THERMOSTAT, "读 T1..T4 预设", internal=internal)
+            hc.CMD_GET_THERMOSTAT, t("device.read_presets"), internal=internal)
         values = hc.unpack_i16(frame.payload, 4) if frame is not None else None
         if values:
             self.presets = values
@@ -410,7 +410,7 @@ class Hp20Device:
     async def read_reflow(self, internal: bool = False) -> list[int] | None:
         frame = await self.request_frame(
             hc.frame_get_reflow(dev_id=self.dev_id, family=self.family),
-            hc.CMD_GET_REFLOW, "读回流曲线", internal=internal)
+            hc.CMD_GET_REFLOW, t("cmd.get_reflow"), internal=internal)
         values = hc.unpack_u16(frame.payload, 8) if frame is not None else None
         if values:
             self.reflow = values
@@ -420,12 +420,12 @@ class Hp20Device:
     async def write_reflow(self, values) -> bool:
         return await self.request_frame(
             hc.frame_set_reflow(values, dev_id=self.dev_id, family=self.family),
-            hc.CMD_SET_REFLOW, "写回流曲线") is not None
+            hc.CMD_SET_REFLOW, t("cmd.set_reflow")) is not None
 
     async def read_repair(self, internal: bool = False) -> list[int] | None:
         frame = await self.request_frame(
             hc.frame_get_repair(dev_id=self.dev_id, family=self.family),
-            hc.CMD_GET_REPAIR, "读维修参数", internal=internal)
+            hc.CMD_GET_REPAIR, t("cmd.get_repair"), internal=internal)
         values = hc.unpack_u16(frame.payload, 8) if frame is not None else None
         if values:
             self.repair = values
@@ -435,12 +435,12 @@ class Hp20Device:
     async def write_repair(self, values) -> bool:
         return await self.request_frame(
             hc.frame_set_repair(values, dev_id=self.dev_id, family=self.family),
-            hc.CMD_SET_REPAIR, "写维修参数") is not None
+            hc.CMD_SET_REPAIR, t("cmd.set_repair")) is not None
 
     async def read_name(self, internal: bool = False) -> str | None:
         frame = await self.request_frame(
             hc.frame_get_name(dev_id=self.dev_id, family=self.family),
-            hc.CMD_GET_NAME, "读蓝牙名", internal=internal)
+            hc.CMD_GET_NAME, t("cmd.get_name"), internal=internal)
         if frame is None:
             return None
         name = hc.decode_name(frame.payload)
@@ -451,17 +451,17 @@ class Hp20Device:
     async def write_name(self, name: str) -> bool:
         return await self.request_frame(
             hc.frame_set_name(name, dev_id=self.dev_id, family=self.family),
-            hc.CMD_SET_NAME, f"写蓝牙名 {name}") is not None
+            hc.CMD_SET_NAME, t("device.write_name", name=name)) is not None
 
     async def send_raw(self, data: bytes) -> bool:
-        """原始帧发送：能识别出 cmd 就按事务等应答，否则只写不等。"""
+        """Send a raw frame: if the cmd can be recognised, wait for the reply as a transaction; otherwise just write."""
         data = bytes(data)
         if len(data) >= 6 and data[0] in (framing.REQ_HEADER, framing.RESP_HEADER):
             cmd = data[3]
-            return await self.request(cmd, data[5:-1], "原始帧发送", raw=data) is not None
+            return await self.request(cmd, data[5:-1], t("device.raw_send"), raw=data) is not None
         if self._cmd_inflight:
             self.stats.busy_rejects += 1
-            self._system(f"{_BUSY_TEXT}: 原始字节")
+            self._system(t("device.busy", what=t("device.raw_bytes")))
             return False
         self._cmd_inflight = True
         self._poll_paused = True
@@ -475,7 +475,7 @@ class Hp20Device:
             self._poll_paused = False
             self._cmd_inflight = False
 
-    # ---------------------------------------------------------------- 轮询
+    # ---------------------------------------------------------------- polling
     async def _poller(self) -> None:
         loop = asyncio.get_running_loop()
         next_due = loop.time() + self.poll_interval
@@ -488,31 +488,31 @@ class Hp20Device:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self._system(f"轮询异常：{exc}")
+                self._system(t("device.poll_error", err=exc))
             delay = next_due - loop.time()
             next_due += self.poll_interval
             if delay > 0:
                 await self._wait_interval(delay)
             else:
-                # 事务本身超出一个周期：不追帧，重新对齐
+                # the transaction itself took longer than one period: don't catch up, realign
                 next_due = loop.time() + self.poll_interval
 
     async def _refresh_params(self) -> None:
-        """w2 变化后的参数补读（App 行为）。内部优先级：忙就下个周期再来，最多 3 次。"""
+        """Re-read parameters after w2 changes (App behaviour). Internal priority: if busy, try next period; at most 3 times."""
         values = await self.read_presets(internal=True)
         if values is None:
             self._refresh_attempts += 1
             if self._refresh_attempts >= 3:
                 self._refresh_pending = False
-                self._system("预设/维修参数补读连续失败，先放弃")
+                self._system(t("device.refresh_failed"))
             return
         await self.read_repair(internal=True)
         self._refresh_pending = False
         self._refresh_attempts = 0
 
     async def _wait_interval(self, delay: float) -> None:
-        """睡到下一个周期。分段睡眠会被 Windows 15.6ms 定时器粒度拖成 ~180ms，
-        所以这里一次睡到底；界面改间隔时 rearm_poll() 会立刻叫醒重排。"""
+        """Sleep until the next period. Sleeping in slices gets stretched to ~180ms by the Windows 15.6ms timer granularity,
+        so this sleeps in one go; when the UI changes the interval, rearm_poll() wakes it up at once to reschedule."""
         self._interval_event.clear()
         try:
             await asyncio.wait_for(self._interval_event.wait(), delay)
@@ -520,10 +520,10 @@ class Hp20Device:
             pass
 
     def rearm_poll(self) -> None:
-        """轮询间隔被改后调用（在 IO 线程里）：立刻重排下一次轮询。"""
+        """Call after the poll interval changes (in the IO thread): reschedule the next poll right away."""
         self._interval_event.set()
 
-    # ---------------------------------------------------------------- 接收
+    # ---------------------------------------------------------------- receiving
     def _on_data(self, data: bytes) -> None:
         for frame in self._parser.feed(data):
             self.stats.rx_frames += 1
@@ -538,14 +538,14 @@ class Hp20Device:
         status = hc.parse_realtime(frame.payload)
         if status is None:
             self.stats.bad_status += 1
-            self._system(f"状态帧 payload 不足 11 字节({len(frame.payload)})")
+            self._system(t("device.status_short", n=len(frame.payload)))
             return
         mode_changed = (self._last_mode is not None
                         and status.effective_mode != self._last_mode)
         self._last_mode = status.effective_mode
         self.status = status
-        # 只在「mode 变化」时补读参数，且必须由 auto_refresh_params 显式开启。
-        # W2 每秒都在变，绝不能拿它当触发条件（L 阶段 bug）。
+        # Re-read parameters only on "mode change", and only if auto_refresh_params is explicitly enabled.
+        # W2 changes every second; it must never be used as the trigger (phase L bug).
         if mode_changed and self.auto_refresh_params:
             self._refresh_pending = True
         cb = self.on_status
@@ -562,7 +562,7 @@ class Hp20Device:
     def _drop_inbox(self, cmd: int) -> None:
         self._inbox = [f for f in self._inbox if f.cmd != cmd]
 
-    # ---------------------------------------------------------------- 回调/工具
+    # ---------------------------------------------------------------- callbacks / helpers
     def _on_transport_down(self, reason: str) -> None:
         self._fail_pending(reason)
         cb = self.on_disconnect
@@ -573,7 +573,7 @@ class Hp20Device:
         self._inbox.clear()
         self._stale.clear()
         if not cancel:
-            self._system(f"链路中断：{reason}")
+            self._system(t("device.link_broken", reason=reason))
 
     def _emit_frame(self, direction: str, data: bytes) -> None:
         cb = self.on_frame

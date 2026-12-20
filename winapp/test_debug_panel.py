@@ -1,8 +1,8 @@
-"""R 阶段：诊断面板（字节带 + 逐字段解析表）与帧解析 schema。
+"""Phase R: diagnostics panel (byte strip + per-field decode table) and the frame-decoding schema.
 
-覆盖：各命令的字段布局、未知命令不硬解、LRC 错误标注、
-以及面板的节流（≤2 次/秒）、滚动保持、不可见不刷、自动刷新开关、
-以及「原始收发 / W2 = 0x」两个已删块的反向断言。
+Covers: the field layout of each command, unknown commands not force-decoded, LRC errors flagged,
+plus the panel's throttling (<=2x/second), scroll position kept, no refresh while hidden, the auto-refresh switch,
+and negative assertions for the two removed blocks "raw TX/RX / W2 = 0x".
 """
 import time
 import unittest
@@ -24,20 +24,20 @@ class TestSchemaIdentify(unittest.TestCase):
     def test_hp20_payload(self):
         raw = hc.response_frame(hc.CMD_IDENTIFY, hc.IDENT_PAYLOAD)
         t = text_of(raw)
-        self.assertIn("型号 payload", t)
+        self.assertIn("Model payload", t)
         self.assertIn("HP20 (0x0209)", t)
-        self.assertIn("RX←设备", t)
+        self.assertIn("RX←device", t)
 
     def test_other_device_is_labelled(self):
         raw = hc.response_frame(hc.CMD_IDENTIFY, bytes((0x07, 0x03)))
-        self.assertIn("非 HP20 (0x0307)", text_of(raw))
+        self.assertIn("Not HP20 (0x0307)", text_of(raw))
 
     def test_identify_request_has_no_payload_fields(self):
         fields, note = framediag.describe(hc.frame_identify())
         self.assertEqual(note, "")
         self.assertEqual([f.name for f in fields],
-                         ["SOF 帧头", "设备头 dev_id|family<<8", "命令 cmd",
-                          "payload 长度", "LRC 校验"])
+                         ["SOF header", "Device header dev_id|family<<8", "Command cmd",
+                          "Payload length", "LRC checksum"])
 
 
 class TestSchemaWriteCommands(unittest.TestCase):
@@ -45,24 +45,24 @@ class TestSchemaWriteCommands(unittest.TestCase):
         t = text_of(hc.frame_set_thermostat(1, 45))
         self.assertIn("index", t)
         self.assertIn("T2", t)
-        self.assertIn("温度 temp", t)
+        self.assertIn("Temperature temp", t)
         self.assertIn("45℃", t)
-        self.assertIn("0x03 设置预设温度", t)
+        self.assertIn("0x03 Set preset temperature", t)
 
     def test_set_thermostat_target_index(self):
         t = text_of(hc.frame_set_thermostat(hc.TARGET_INDEX, 250))
-        self.assertIn("目标温度 T5", t)
+        self.assertIn("Target temp T5", t)
         self.assertIn("250℃", t)
 
     def test_set_preheat_channel(self):
         self.assertIn("T2", text_of(hc.frame_set_preheat(1)))
-        self.assertIn("T4（停止通道，固定 0℃）", text_of(hc.frame_set_preheat(3)))
+        self.assertIn("T4 (stop channel, fixed 0℃)", text_of(hc.frame_set_preheat(3)))
 
     def test_set_reflow_eight_fields(self):
         values = [150, 120, 180, 90, 260, 60, 80, 300]
         t = text_of(hc.frame_set_reflow(values))
         for name, unit, value in zip(hc.REFLOW_FIELDS, ["℃", "s"] * 4, values):
-            self.assertIn(f"{name}({unit})", t)
+            self.assertIn(f"{hc.field_label(name)}({unit})", t)
             self.assertIn(f"{value}{unit}", t)
         self.assertIn("u16le", t)
 
@@ -70,19 +70,19 @@ class TestSchemaWriteCommands(unittest.TestCase):
         values = [100, 120, 80, 120, 80, 120, 260, 120]
         t = text_of(hc.frame_set_repair(values))
         for name in hc.REPAIR_FIELDS:
-            self.assertIn(name, t)
+            self.assertIn(hc.field_label(name), t)
 
     def test_set_name_ascii(self):
         t = text_of(hc.frame_set_name("HP20-A"))
-        self.assertIn("蓝牙名", t)
+        self.assertIn("Bluetooth name", t)
         self.assertIn("'HP20-A'", t)
 
     def test_write_ack_is_not_parsed_as_payload(self):
         ack = hc.response_frame(hc.CMD_SET_PREHEAT, b"\x00")
         fields, note = framediag.describe(ack)
         self.assertEqual(note, "")
-        self.assertEqual([f.name for f in fields][-2:], ["应答 ack", "LRC 校验"])
-        self.assertIn("成功", text_of(ack))
+        self.assertEqual([f.name for f in fields][-2:], ["Reply ack", "LRC checksum"])
+        self.assertIn("Success", text_of(ack))
 
 
 class TestSchemaReadCommands(unittest.TestCase):
@@ -90,27 +90,27 @@ class TestSchemaReadCommands(unittest.TestCase):
         raw = hc.response_frame(hc.CMD_GET_THERMOSTAT, hc.pack_u16([66, 200, 300, 0]))
         t = text_of(raw)
         for i, value in enumerate([66, 200, 300, 0]):
-            self.assertIn(f"预设 T{i + 1}", t)
+            self.assertIn(f"Preset T{i + 1}", t)
             self.assertIn(f"{value}℃", t)
-        self.assertIn("停止通道", t)
+        self.assertIn("stop channel", t)
 
     def test_read_reflow(self):
         raw = hc.response_frame(hc.CMD_GET_REFLOW, hc.pack_u16([150, 120, 180, 90,
                                                               260, 60, 80, 300]))
         t = text_of(raw)
-        self.assertIn("预热温度(℃)", t)
-        self.assertIn("冷却时间(s)", t)
+        self.assertIn("Preheat temp(℃)", t)
+        self.assertIn("Cooling time(s)", t)
         self.assertIn("300s", t)
 
     def test_read_repair(self):
         raw = hc.response_frame(hc.CMD_GET_REPAIR, hc.pack_u16([100, 120, 80, 120,
                                                               80, 120, 260, 120]))
-        self.assertIn("除胶温度(℃)", text_of(raw))
+        self.assertIn("Debond temp(℃)", text_of(raw))
 
     def test_read_name(self):
         raw = hc.response_frame(hc.CMD_GET_NAME, b"HP20\x00")
         t = text_of(raw)
-        self.assertIn("蓝牙名", t)
+        self.assertIn("Bluetooth name", t)
         self.assertIn("'HP20'", t)
 
     def test_realtime_status_all_fields(self):
@@ -119,10 +119,10 @@ class TestSchemaReadCommands(unittest.TestCase):
             channel_or_stage=0, mode=2, w2=0x29BF, input_voltage_raw=279,
             output_state_raw=0x02)
         t = text_of(hc.response_frame(hc.CMD_REALTIME, payload))
-        for word in ("当前温度", "40℃", "供电功率", "140W", "输入电压", "27.9V",
-                     "输出状态", "加热模式运行中", "当前功率", "6W",
-                     "W1 目标/挡位/模式", "目标 40℃", "挡位 T1", "模式 加热(2)",
-                     "W2 计时（64 进制 MM:SS）", "OFF"):
+        for word in ("Current temp", "40℃", "Supply power", "140W", "Input voltage", "27.9V",
+                     "Output state", "Heating running", "Current power", "6W",
+                     "W1 target/channel/mode", "target 40℃", "channel T1", "mode Heating(2)",
+                     "W2 timer (base-64 MM:SS)", "OFF"):
             self.assertIn(word, t, word)
 
     def test_w2_decoded_as_mmss(self):
@@ -137,17 +137,17 @@ class TestUnknownAndBrokenFrames(unittest.TestCase):
     def test_unknown_command_is_not_parsed(self):
         raw = hc.response_frame(0x0D, b"\x01\x02\x03")
         fields, note = framediag.describe(raw)
-        self.assertIn("未知命令 0x0D", note)
-        self.assertNotIn("payload（不完整）", [f.name for f in fields])
-        self.assertNotIn("当前温度", text_of(raw))
-        self.assertIn("字节带", text_of(raw))
+        self.assertIn("Unknown command 0x0D", note)
+        self.assertNotIn("Payload (incomplete)", [f.name for f in fields])
+        self.assertNotIn("Current temp", text_of(raw))
+        self.assertIn("Byte strip", text_of(raw))
 
     def test_lrc_error_is_flagged(self):
         raw = bytearray(hc.frame_realtime())
         raw[-1] ^= 0xFF
         t = text_of(bytes(raw))
-        self.assertIn("LRC 校验", t)
-        self.assertIn("错（应为 0x", t)
+        self.assertIn("LRC checksum", t)
+        self.assertIn("Wrong (expected 0x", t)
 
     def test_lrc_ok(self):
         self.assertIn("ok", text_of(hc.frame_realtime()))
@@ -155,17 +155,17 @@ class TestUnknownAndBrokenFrames(unittest.TestCase):
     def test_short_payload_is_reported(self):
         raw = hc.response_frame(hc.CMD_REALTIME, b"\x28\x00\x8C")
         t = text_of(raw)
-        self.assertIn("payload（不完整）", t)
-        self.assertIn("期望 11 字节", t)
+        self.assertIn("Payload (incomplete)", t)
+        self.assertIn("Expected 11 bytes", t)
 
     def test_length_field_mismatch_is_reported(self):
         raw = bytearray(hc.frame_realtime())
-        raw[4] = 5                      # 长度字段写坏
+        raw[4] = 5                      # corrupt the length field
         t = text_of(bytes(raw))
-        self.assertIn("长度不符", t)
+        self.assertIn("length mismatch", t)
 
     def test_byte_band_is_one_line_up_to_32_bytes(self):
-        """17 字节的 RX 帧必须单行：以前 16 字节/行会留一个「偏移 16 / 字节 8B」的半行。"""
+        """A 17-byte RX frame must be one row: 16 bytes/row used to leave a half row "offset 16 / byte 8B"."""
         payload = hc.build_realtime_payload(
             current_temp=40, supply_power_w=140, output_power_w=6, target_temp=40,
             channel_or_stage=0, mode=2, w2=0x29BF, input_voltage_raw=279,
@@ -173,19 +173,19 @@ class TestUnknownAndBrokenFrames(unittest.TestCase):
         raw = hc.response_frame(hc.CMD_REALTIME, payload)
         self.assertEqual(len(raw), 17)
         lines = framediag.byte_band(raw)
-        self.assertEqual(sum(1 for line in lines if "偏移" in line), 1, lines)
-        self.assertEqual(sum(1 for line in lines if line.startswith("  字节")), 1, lines)
-        body = [line for line in lines if line.startswith("  字节")][0]
-        self.assertEqual(len(body.replace("  字节", "").split()), 17)
+        self.assertEqual(sum(1 for line in lines if "Offset" in line), 1, lines)
+        self.assertEqual(sum(1 for line in lines if line.startswith("  Byte")), 1, lines)
+        body = [line for line in lines if line.startswith("  Byte")][0]
+        self.assertEqual(len(body.replace("  Byte", "").split()), 17)
 
     def test_byte_band_wraps_only_over_32_bytes(self):
-        raw = hc.response_frame(0x0D, bytes(range(28)))          # 5+28+1 = 34 字节
+        raw = hc.response_frame(0x0D, bytes(range(28)))          # 5+28+1 = 34 bytes
         self.assertEqual(len(raw), 34)
         lines = framediag.byte_band(raw)
-        self.assertEqual(sum(1 for line in lines if "偏移" in line), 2, lines)
-        rows = [line for line in lines if line.startswith("  字节")]
-        self.assertEqual(len(rows[0].replace("  字节", "").split()), 32)
-        self.assertEqual(len(rows[1].replace("  字节", "").split()), 2)
+        self.assertEqual(sum(1 for line in lines if "Offset" in line), 2, lines)
+        rows = [line for line in lines if line.startswith("  Byte")]
+        self.assertEqual(len(rows[0].replace("  Byte", "").split()), 32)
+        self.assertEqual(len(rows[1].replace("  Byte", "").split()), 2)
 
     def test_bytes_per_line_constant_is_32(self):
         self.assertEqual(framediag.BYTES_PER_LINE, 32)
@@ -197,7 +197,7 @@ def _app_or_skip(test):
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
     original = app_mod.should_auto_connect
@@ -236,7 +236,7 @@ class PanelCase(unittest.TestCase):
                 pass
 
     def show_panel(self):
-        """切到设备页（面板可见）。"""
+        """Switch to the device tab (panel visible)."""
         self.app.notebook.select(self.app.device_tab)
         self.root.update()
 
@@ -255,34 +255,34 @@ class TestPanelContent(PanelCase):
         raw = self.feed_status()
         self.app._refresh_debug_panel(force=True)
         text = self.app._debug_snapshot()
-        self.assertIn("最近发送", text)
-        self.assertIn("最近接收", text)
-        self.assertIn("RX←设备", text)
-        self.assertIn("字节带", text)
-        self.assertIn("字段解析", text)
-        self.assertIn("计数", text)
-        self.assertIn("丢帧", text)
-        self.assertIn("重连", text)
-        self.assertIn("DF  09  02  0A", text)     # 状态帧原始字节在字节带里
-        self.assertIn("当前温度", text)
-        self.assertIn("0A 读实时状态", text)
+        self.assertIn("Latest sent", text)
+        self.assertIn("Latest received", text)
+        self.assertIn("RX←device", text)
+        self.assertIn("Byte strip", text)
+        self.assertIn("Field decode", text)
+        self.assertIn("Counters", text)
+        self.assertIn("dropped", text)
+        self.assertIn("reconnects", text)
+        self.assertIn("DF  09  02  0A", text)     # raw bytes of the status frame are in the byte strip
+        self.assertIn("Current temp", text)
+        self.assertIn("0A Read live status", text)
 
     def test_removed_blocks_are_gone(self):
-        """反向断言：用户要求删掉的两块不能再出现。"""
+        """Negative assertion: the two blocks the user asked to remove must not come back."""
         self.feed_status()
         self.feed_status("TX")
         text = self.app._debug_snapshot()
-        self.assertNotIn("原始收发", text)
+        self.assertNotIn("Raw TX/RX", text)
         self.assertNotIn("W2 = 0x", text)
-        self.assertNotIn("低6位", text)
-        self.assertNotIn("次7位", text)
+        self.assertNotIn("low 6 bits", text)
+        self.assertNotIn("next 7 bits", text)
 
     def test_tx_frame_is_shown_with_direction(self):
         tx = hc.frame_set_thermostat(hc.TARGET_INDEX, 60)
         self.app._handle_event("frame", ("TX", tx))
         text = self.app._debug_snapshot()
-        self.assertIn("最近发送 (TX→设备", text)
-        self.assertIn("温度 temp", text)
+        self.assertIn("Latest sent (TX→device", text)
+        self.assertIn("Temperature temp", text)
         self.assertIn("60℃", text)
 
     def test_text_widget_is_read_only(self):
@@ -299,25 +299,25 @@ class TestPanelContent(PanelCase):
         self.app._copy_debug()
         self.assertEqual(len(clipboard), 1)
         self.assertTrue(clipboard[0].strip())
-        for word in ("字节带", "字段解析", "计数"):
+        for word in ("Byte strip", "Field decode", "Counters"):
             self.assertIn(word, clipboard[0])
-        self.assertNotIn("原始收发", clipboard[0])
+        self.assertNotIn("Raw TX/RX", clipboard[0])
 
     def test_tx_and_rx_blocks_coexist(self):
-        """回归防线：TX 与 RX 各自保留最后一帧，不再互相覆盖（面板不再来回闪）。"""
+        """Regression guard: TX and RX each keep their own last frame and no longer overwrite each other (no more flicker)."""
         tx = hc.frame_set_thermostat(hc.TARGET_INDEX, 60)
         rx = hc.response_frame(hc.CMD_REALTIME, hc.build_realtime_payload(**STATUS_PAYLOAD))
         self.app._handle_event("frame", ("TX", tx))
         self.app._handle_event("frame", ("RX", rx))
         text = self.app._debug_snapshot()
-        self.assertIn("最近发送 (TX→设备", text)
-        self.assertIn("最近接收 (RX←设备", text)
-        # 字节带是按列对齐的（字节间两个空格），所以逐行比对字节带里的真实文本
+        self.assertIn("Latest sent (TX→device", text)
+        self.assertIn("Latest received (RX←device", text)
+        # the byte strip is column-aligned (two spaces between bytes), so compare against the real text of each strip row
         for line in framediag.byte_band(tx):
-            self.assertIn(line, text, "TX 的原始字节被 RX 覆盖了")
+            self.assertIn(line, text, "TX raw bytes were overwritten by RX")
         for line in framediag.byte_band(rx):
-            self.assertIn(line, text, "RX 的原始字节被 TX 覆盖了")
-        # 两段各自的时间戳都要在
+            self.assertIn(line, text, "RX raw bytes were overwritten by TX")
+        # each section's own timestamp must be present
         self.assertIn(self.app._last_tx[1], text)
         self.assertIn(self.app._last_rx[1], text)
 
@@ -325,15 +325,15 @@ class TestPanelContent(PanelCase):
         tx = hc.frame_set_thermostat(hc.TARGET_INDEX, 60)
         self.app._handle_event("frame", ("TX", tx))
         text = self.app._debug_snapshot()
-        self.assertIn("最近发送 (TX→设备", text)
-        self.assertIn("还没有收到过帧", text)
-        self.assertNotIn("还没有发送过帧", text)
+        self.assertIn("Latest sent (TX→device", text)
+        self.assertIn("no frame received yet", text)
+        self.assertNotIn("no frame sent yet", text)
         self.app._clear_debug()
         self.app._handle_event("frame", ("RX", hc.response_frame(
             hc.CMD_REALTIME, hc.build_realtime_payload(**STATUS_PAYLOAD))))
         text = self.app._debug_snapshot()
-        self.assertIn("还没有发送过帧", text)
-        self.assertIn("最近接收 (RX←设备", text)
+        self.assertIn("no frame sent yet", text)
+        self.assertIn("Latest received (RX←device", text)
 
     def test_copy_all_contains_both_blocks(self):
         tx = hc.frame_set_thermostat(hc.TARGET_INDEX, 60)
@@ -346,17 +346,17 @@ class TestPanelContent(PanelCase):
         self.app.root.clipboard_append = lambda text: clipboard.append(text)
         self.app._copy_debug()
         copied = clipboard[0]
-        self.assertIn("最近发送", copied)
-        self.assertIn("最近接收", copied)
-        self.assertIn("计数", copied)
+        self.assertIn("Latest sent", copied)
+        self.assertIn("Latest received", copied)
+        self.assertIn("Counters", copied)
 
     def test_clear_shows_empty_state(self):
         self.feed_status()
         self.app._refresh_debug_panel(force=True)
         self.app._clear_debug()
         text = self.app.debug_text.get("1.0", "end")
-        self.assertIn("还没有发送过帧", text)
-        self.assertIn("还没有收到过帧", text)
+        self.assertIn("no frame sent yet", text)
+        self.assertIn("no frame received yet", text)
         self.assertIsNone(self.app._last_tx)
         self.assertIsNone(self.app._last_rx)
 
@@ -368,16 +368,16 @@ class TestPanelRefreshPolicy(PanelCase):
             self.feed_status()
             self.app._refresh_debug_panel()
             self.root.update()
-            time.sleep(0.05)                 # ~0.5s 内 10 帧
+            time.sleep(0.05)                 # 10 frames in ~0.5s
         while time.monotonic() - started < 1.0:
             self.root.update()
             time.sleep(0.02)
         self.root.update()
         self.assertLessEqual(len(self.renders), 3,
-                             f"1 秒内重写了 {len(self.renders)} 次（应 ≤2 次/秒）")
+                             f"rewrote {len(self.renders)} times within 1 second (should be <=2/second)")
 
     def test_scroll_position_is_preserved(self):
-        for _ in range(6):                   # 塞长内容，制造可滚动
+        for _ in range(6):                   # add long content to make it scrollable
             self.feed_status()
             self.app._refresh_debug_panel(force=True)
         self.root.update()
@@ -388,7 +388,7 @@ class TestPanelRefreshPolicy(PanelCase):
         self.root.update()
         after = self.app.debug_text.yview()
         self.assertAlmostEqual(before[0], after[0], places=2,
-                               msg=f"重写后滚动位置跳了: {before} -> {after}")
+                               msg=f"scroll position jumped after rewrite: {before} -> {after}")
 
     def test_not_visible_no_rewrite_then_refresh_when_back(self):
         self.hide_panel()
@@ -397,24 +397,24 @@ class TestPanelRefreshPolicy(PanelCase):
             self.feed_status()
             self.app._refresh_debug_panel()
             self.root.update()
-        self.assertEqual(len(self.renders), before, "面板不可见时不该重写")
-        self.assertTrue(self.app._debug_dirty, "不可见期间要留着待刷标记")
-        self.show_panel()                    # 切回来 -> 补刷
+        self.assertEqual(len(self.renders), before, "the panel must not be rewritten while hidden")
+        self.assertTrue(self.app._debug_dirty, "the dirty flag must be kept while hidden")
+        self.show_panel()                    # switch back -> catch-up refresh
         self.root.update()
         self.assertGreater(len(self.renders), before)
 
     def test_auto_refresh_off_waits_for_manual_refresh(self):
         self.app._debug_auto.set(False)
-        self.app._refresh_debug_panel(force=True)      # 先让缓存与内容同步
+        self.app._refresh_debug_panel(force=True)      # sync the cache with the content first
         before = len(self.renders)
         self.feed_status()
         self.app._refresh_debug_panel()
         self.root.update()
-        self.assertEqual(len(self.renders), before, "关掉自动刷新后不该自己刷")
-        self.app._refresh_debug_panel(force=True)      # 「刷新一次」
+        self.assertEqual(len(self.renders), before, "with auto refresh off it must not refresh by itself")
+        self.app._refresh_debug_panel(force=True)      # "Refresh once"
         self.root.update()
         self.assertGreater(len(self.renders), before)
-        self.assertIn("最近接收", self.app.debug_text.get("1.0", "end"))
+        self.assertIn("Latest received", self.app.debug_text.get("1.0", "end"))
 
 
 if __name__ == "__main__":

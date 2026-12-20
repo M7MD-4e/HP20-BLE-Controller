@@ -2,6 +2,10 @@
 
 **English** | [简体中文](README-zh.md)
 
+> **English-translated fork.** This is a fork of [Daoguan-king/HP20-BLE-Controller](https://github.com/Daoguan-king/HP20-BLE-Controller)
+> with the app's interface, code comments and docs translated into English. All credit for the original work goes to its author;
+> the device protocol code is unchanged. The interface is English by default; run with `--lang zh` for the original Chinese UI.
+
 An **unofficial** Windows desktop controller for the ALIENTEK / 正点原子 **HP20** heating platform, written in Python (bleak + Tkinter).
 
 > **Disclaimer**
@@ -33,6 +37,7 @@ python winapp\atk_hp20.py                       # GUI, scan and pick your device
 python winapp\atk_hp20.py --address AA:BB:CC:DD:EE:FF
 python winapp\atk_hp20.py --probe   AA:BB:CC:DD:EE:FF   # read-only self check (exit 0/1/2)
 python winapp\atk_hp20.py --sim                          # built-in simulated device, no hardware
+python winapp\atk_hp20.py --lang zh                      # Chinese interface (default: English)
 python winapp\atk_hp20.py --selftest                     # 44-step end-to-end self test
 python -m unittest discover -s winapp -p "test_*.py"     # unit tests
 ```
@@ -44,12 +49,12 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
 Runs tests and the self test first, then packages with PyInstaller into `dist\`
-(`HP20上位机.exe` windowed + `hp20-cli.exe` console). See `packaging/README.md` for parameters and packaging pitfalls.
+(`HP20-Controller.exe` windowed + `hp20-cli.exe` console). See `packaging/README.md` for parameters and packaging pitfalls.
 
 ## Documentation
 
-- `docs/hp20_protocol.md` — protocol spec (frame layout, commands, status fields, timing) — Chinese
-- `docs/DELIVERY-zh.md` — full delivery notes: verified behaviour, known limitations, troubleshooting — Chinese
+- `docs/hp20_protocol.md` — protocol spec (frame layout, commands, status fields, timing)
+- `docs/DELIVERY-zh.md` — full delivery notes: verified behaviour, known limitations, troubleshooting (translated to English; file name kept)
 - `protocol/*.json` — machine-readable command / field tables
 
 ## Status fields (summary)

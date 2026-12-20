@@ -1,6 +1,6 @@
-"""曲线几何、取点与双轴数据准备 —— 不依赖 tkinter，可单独单测。
+"""Curve geometry, hit testing and dual-axis data preparation; no tkinter dependency, so it can be unit-tested alone.
 
-单图双 Y 轴：左轴温度（℃）、右轴功率（W），共用 X 轴与同一套网格。
+One chart, two Y axes: temperature (℃) on the left, power (W) on the right, sharing the X axis and one grid.
 """
 from __future__ import annotations
 
@@ -8,33 +8,35 @@ import time
 from dataclasses import dataclass, field
 from typing import Sequence
 
-PAD_L = 58.0     # 左侧温度刻度
-PAD_R = 58.0     # 右侧功率刻度
+from i18n import t
+
+PAD_L = 58.0     # left: temperature scale
+PAD_R = 58.0     # right: power scale
 PAD_T = 18.0
 PAD_B = 24.0
 
 
 @dataclass(frozen=True)
 class Sample:
-    """一帧实时状态的采样点。温度取 payload[0:2]，功率取 payload[6]。"""
+    """One sample of the live status. Temperature from payload[0:2], power from payload[6]."""
     ts: float
     temp: int
     target: int
     power: int
     w2: int
     mode: int
-    timer: str = ""       # 计时文案（MM:SS / OFF）由上层填，chart 保持设备无关
-    mode_text: str = ""   # 模式文案同样由上层填
-    timer_label: str = "" # 「加热时间」/「休眠倒计时」也由上层按模式填
-    heating: bool = True  # 由上层用 hp20_commands.is_heating 判定；不加热不画目标曲线
+    timer: str = ""       # timer text (MM:SS / OFF) filled in by the caller; chart stays device-agnostic
+    mode_text: str = ""   # mode text, likewise filled in by the caller
+    timer_label: str = "" # "Heating time" / "Sleep countdown", also filled in by the caller based on the mode
+    heating: bool = True  # decided by the caller with hp20_commands.is_heating; no target curve when not heating
 
 
 @dataclass(frozen=True)
 class Layout:
     width: float
     height: float
-    left: float      # 绘图区左边界
-    right: float     # 绘图区右边界
+    left: float      # left edge of the plot area
+    right: float     # right edge of the plot area
     top: float
     bottom: float
     plot_w: float
@@ -43,20 +45,21 @@ class Layout:
 
 @dataclass(frozen=True)
 class DualAxis:
-    """单图双轴所需的数据与两套范围。"""
+    """Data and both ranges for the single dual-axis chart."""
     temps: list[float] = field(default_factory=list)
     powers: list[float] = field(default_factory=list)
     temp_lo: float = 0.0
     temp_hi: float = 0.0
     temp_step: float = 10.0
-    power_lo: float = 0.0        # 功率轴固定从 0 起（与温度轴一致）
+    power_lo: float = 0.0        # the power axis always starts at 0 (same as the temperature axis)
     power_max: int = 10
-    targets: list[float | None] = field(default_factory=list)   # 目标曲线（不加热 -> None）
+    targets: list[float | None] = field(default_factory=list)   # target curve (None when not heating)
 
 
-# 导出图（离屏重绘）专用的四边内边距，单位是 **1x 基准**；实际按 scale 乘。
-# 屏幕上的 PAD_* 是给 14px 字体留的，导出图字体更大、还要放标题与图例，所以单独一套，
-# 但**仍然共用同一个 Layout 结构体与 layout() 函数**，避免出现「两套布局各自漂移」。
+# Padding on all four sides for the exported chart (off-screen redraw), in **1x base units**; multiplied by scale.
+# The on-screen PAD_* values are sized for a 14px font; the export uses larger fonts and also needs room for the
+# title and legend, so it has its own set, but **still shares the same Layout struct and layout() function** so that
+# "two layouts drifting apart" cannot happen.
 PAD_L_EXPORT = 35.0
 PAD_R_EXPORT = 35.0
 PAD_T_EXPORT = 30.0
@@ -75,7 +78,7 @@ def layout(width: float, height: float, pad_l: float = PAD_L, pad_r: float = PAD
 
 
 def nice_bounds(lo: float, hi: float, target_ticks: int = 5) -> tuple[float, float, float]:
-    """把区间扩到整刻度，返回 (lo, hi, step)。"""
+    """Expand the interval to whole ticks; returns (lo, hi, step)."""
     span = max(float(hi) - float(lo), 1e-6)
     for cand in (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000):
         if span / cand <= target_ticks:
@@ -98,22 +101,23 @@ def power_bound(samples: Sequence[Sample], floor: int = 10) -> int:
     return max(peak, floor)
 
 
-AXIS_MIN = 0.0        # 两个坐标轴的下界都固定为 0（用户要求）
+AXIS_MIN = 0.0        # both axes have their lower bound fixed at 0 (user's request)
 
 
 def dual_axis(samples: Sequence[Sample], temp_margin: float = 5.0) -> DualAxis:
-    """把采样点拆成（温度序列, 功率序列, 左轴范围, 右轴范围）。
+    """Split the samples into (temperature series, power series, left-axis range, right-axis range).
 
-    下界固定 0：温度/功率都从 0 起，上限仍按数据自适应（带一点余量）。
-    以前温度下界跟着数据走，停热与加热两段之间会得到 44~56 与 54~66 两种局部区间，
-    同一张图的斜率含义随数据跳动，用户看不出「升了多少度」。
+    Lower bound fixed at 0: temperature and power both start at 0; the upper bound still adapts to the data (with
+    some margin). The temperature lower bound used to follow the data, so stopped and heating sections got local
+    ranges like 44-56 and 54-66, the slope of the same chart meant something different as data changed, and the
+    user could not tell "how many degrees it rose".
     """
     samples = list(samples)
     if not samples:
         return DualAxis()
     temps = [float(s.temp) for s in samples]
     powers = [float(s.power) for s in samples]
-    # 不加热时目标温度是设备残留值：既不画曲线，也不许它把量程拉大
+    # When not heating, the target temperature is a stale device value: neither drawn nor allowed to stretch the range
     heating_targets = [float(s.target) for s in samples if s.heating]
     targets: list[float | None] = [float(s.target) if s.heating else None for s in samples]
     top = max(temps + heating_targets) if (temps or heating_targets) else AXIS_MIN
@@ -136,7 +140,7 @@ def x_of(index: int, count: int, lay: Layout) -> float:
 
 
 def x_time(ts: float, t0: float, t1: float, lay: Layout) -> float:
-    """真实时间戳 -> 画布 x（X 轴是时间，不是样本序号）。"""
+    """Real timestamp -> canvas x (the X axis is time, not sample index)."""
     span = t1 - t0
     if span <= 0:
         return lay.left
@@ -144,15 +148,15 @@ def x_time(ts: float, t0: float, t1: float, lay: Layout) -> float:
     return lay.left + frac * lay.plot_w
 
 
-# 时间刻度的粒度阈值（秒）
-TICK_SUB_SECOND_SPAN = 10.0      # <= 10 s：3 个刻度 + 0.1 秒精度
-TICK_MINUTE_SPAN = 60.0          # <= 60 s：4 个刻度 + MM:SS；更大：5 个 + HH:MM:SS
+# Granularity thresholds for time ticks (seconds)
+TICK_SUB_SECOND_SPAN = 10.0      # <= 10 s: 3 ticks + 0.1 s precision
+TICK_MINUTE_SPAN = 60.0          # <= 60 s: 4 ticks + MM:SS; longer: 5 ticks + HH:MM:SS
 
 
 def _time_label(stamp: float, span: float) -> str:
-    """时间标签：跨度 <=10s 用 MM:SS.d（0.1 秒），<=60s 用 MM:SS，否则 HH:MM:SS。
+    """Time label: span <=10s uses MM:SS.d (0.1 s), <=60s uses MM:SS, otherwise HH:MM:SS.
 
-    秒级精度在几秒的窗口里必然撞车（28:46 会连着出现两次），所以短跨度给到 0.1 秒。
+    In a window of a few seconds, second precision inevitably collides (28:46 would appear twice in a row), so short spans get 0.1 s.
     """
     if span <= TICK_SUB_SECOND_SPAN:
         tenth = round(float(stamp) * 10) / 10
@@ -165,7 +169,7 @@ def _time_label(stamp: float, span: float) -> str:
 
 
 def _tick_count(span: float) -> int:
-    """刻度数量按跨度自适应：越短越少（少而准，胜过挤满重复标签）。"""
+    """Tick count adapts to the span: shorter means fewer (few and accurate beats crowded repeated labels)."""
     if span <= TICK_SUB_SECOND_SPAN:
         return 3
     if span <= TICK_MINUTE_SPAN:
@@ -174,12 +178,12 @@ def _tick_count(span: float) -> int:
 
 
 def time_ticks(samples: Sequence[Sample], n: int = 5) -> list[tuple[float, str]]:
-    """X 轴时间刻度：返回 [(x_ratio 0..1, 标签)]，按跨度自适应 3~5 个且标签**严格互不相同**。
+    """X-axis time ticks: returns [(x_ratio 0..1, label)], 3-5 depending on the span, with labels **strictly distinct**.
 
-    - 用样本自带的真实 ts（不看轮询间隔，也不拿序号当时间）；
-    - 数量：<=10s 三个、<=60s 四个、更大五个；`n` 只为兼容旧调用保留，不参与决定数量；
-    - 生成后按标签去重（保第一个），保证严格递增；若去重后只剩一个，退回首尾两点；
-    - 样本 < 2 个、或所有时间戳相同（无跨度）时返回 []，由界面显示 "--:--"。
+    - Uses each sample's real ts (does not look at the poll interval, never uses the index as time);
+    - Count: <=10s three, <=60s four, longer five; `n` is kept only for old callers and does not affect the count;
+    - Labels are de-duplicated after generation (first one kept) so they strictly increase; if only one is left, fall back to the two end points;
+    - Fewer than 2 samples, or all timestamps equal (no span), returns [] and the UI shows "--:--".
     """
     samples = list(samples)
     if len(samples) < 2:
@@ -196,7 +200,7 @@ def time_ticks(samples: Sequence[Sample], n: int = 5) -> list[tuple[float, str]]
         frac = i / (count - 1)
         label = _time_label(t0 + span * frac, span)
         if label in seen:
-            continue                      # 秒级精度撞车：丢掉重复的那个
+            continue                      # second precision collided: drop the duplicate
         seen.add(label)
         ticks.append((frac, label))
     if len(ticks) <= 1:
@@ -205,7 +209,7 @@ def time_ticks(samples: Sequence[Sample], n: int = 5) -> list[tuple[float, str]]
 
 
 def hit_time(x: float, lay: Layout, samples: Sequence[Sample]) -> Sample | None:
-    """画布 x -> 时间最近的那个样本（十字准线与浮框按时间对齐）。"""
+    """Canvas x -> the sample nearest in time (crosshair and tooltip are aligned by time)."""
     samples = list(samples)
     if not samples:
         return None
@@ -226,14 +230,14 @@ def y_temp(value: float, lay: Layout, lo: float, hi: float) -> float:
 
 
 def y_power(value: float, lay: Layout, pmax: float) -> float:
-    """右轴功率用同一块绘图区，只是量程不同。"""
+    """The right-axis power uses the same plot area, just with a different range."""
     span = max(pmax, 1e-6)
     frac = min(max(value / span, 0.0), 1.0)
     return lay.bottom - frac * lay.plot_h
 
 
 def hit_index(x: float, lay: Layout, count: int) -> int | None:
-    """画布 x -> 数据点下标。缩放/量程变化只影响 layout，不改变这个换算。"""
+    """Canvas x -> data point index. Zooming/range changes only affect the layout, not this conversion."""
     if count <= 0:
         return None
     if count == 1:
@@ -252,12 +256,12 @@ def hit_sample(x: float, samples: Sequence[Sample], lay: Layout) -> Sample | Non
     return samples[idx]
 
 
-# ---------------------------------------------------------------- 功率进度条
+# ---------------------------------------------------------------- power bar
 POWER_BAR_COLORS = ((50.0, "#2e7d32"), (80.0, "#f57c00"), (100.01, "#c62828"))
 
 
 def power_bar(percent: float) -> tuple[float, str]:
-    """输出功率占比 -> (填充比例 0..1, 颜色)。阈值：<50% 绿 / <80% 橙 / 其余红。"""
+    """Output power share -> (fill ratio 0..1, colour). Thresholds: <50% green / <80% orange / otherwise red."""
     pct = min(max(float(percent), 0.0), 100.0)
     color = POWER_BAR_COLORS[-1][1]
     for limit, candidate in POWER_BAR_COLORS:
@@ -268,14 +272,14 @@ def power_bar(percent: float) -> tuple[float, str]:
 
 
 def readout_rows(sample: Sample, unit: str = "℃") -> list[tuple[str, str]]:
-    """悬浮框内容（键, 值）—— 界面只负责排版。温度与功率一起给。"""
+    """Tooltip content (key, value); the UI only lays it out. Temperature and power together."""
     return [
-        ("时间", _clock(sample.ts)),
-        ("当前温度", f"{sample.temp} {unit}"),
-        ("目标温度", f"{sample.target} {unit}"),
-        ("当前功率", f"{sample.power} W"),
-        (sample.timer_label or "计时", sample.timer or "--"),
-        ("模式", sample.mode_text or f"{sample.mode}"),
+        (t("chart.time"), _clock(sample.ts)),
+        (t("chart.cur_temp"), f"{sample.temp} {unit}"),
+        (t("chart.target_temp"), f"{sample.target} {unit}"),
+        (t("chart.cur_power"), f"{sample.power} W"),
+        (sample.timer_label or t("status.timer"), sample.timer or "--"),
+        (t("chart.mode"), sample.mode_text or f"{sample.mode}"),
     ]
 
 

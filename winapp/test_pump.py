@@ -1,8 +1,8 @@
-"""P0-A 事件泵：任一处理器抛异常都不能让界面永久假死（静默失效）。
+"""P0-A event pump: an exception in any handler must not freeze the UI forever (silent failure).
 
-修复前：`_handle_event` 不在 try 内，且「重排自己」写在循环最后一行 —— 任一处理器
-抛异常（future 已取消、控件已销毁、logger 写盘失败…）就会让 `_pump_job` 永远为 None，
-Tk 又不报错，于是界面还在、按钮还亮、数据再也不动。
+Before the fix: `_handle_event` wasn't inside a try, and "reschedule itself" was the last line of the loop, so any handler
+raising (future already cancelled, widget destroyed, logger write failed…) left `_pump_job` as None forever;
+Tk reports nothing, so the window is still there, the buttons still lit, and the data never moves again.
 """
 import contextlib
 import io
@@ -12,16 +12,16 @@ import atk_hp20 as app_mod
 
 
 def _app_or_skip(test):
-    """需要能创建 Tk 窗口；无显示环境就跳过。"""
+    """Needs to be able to create a Tk window; skipped without a display."""
     import tkinter as tk
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
     original = app_mod.should_auto_connect
-    app_mod.should_auto_connect = lambda _opts: False     # 测试里不要自动连接
+    app_mod.should_auto_connect = lambda _opts: False     # don't auto-connect in tests
     try:
         app = app_mod.Hp20App(root, opts)
     finally:
@@ -42,7 +42,7 @@ class TestPumpSurvivesHandlerError(unittest.TestCase):
                 pass
 
     def _cancel_pending(self) -> None:
-        """先撤掉已排的那一拍，保证一轮 _pump 之后只剩一个新 job（否则销毁后会刷 Tk 报错）。"""
+        """Cancel the already-scheduled tick first, so only one new job remains after a _pump round (otherwise Tk errors spill out after destroy)."""
         job, self.app._pump_job = self.app._pump_job, None
         if job is not None:
             try:
@@ -58,37 +58,37 @@ class TestPumpSurvivesHandlerError(unittest.TestCase):
         return err.getvalue()
 
     def test_pump_reschedules_before_handling(self):
-        """核心断言：处理器抛异常后 `_pump_job` 必须已被重新排上。"""
-        self.app.events.put(("status", None))       # -> _on_status(None) 必抛 AttributeError
+        """Core assertion: after a handler raises, `_pump_job` must already be rescheduled."""
+        self.app.events.put(("status", None))       # -> _on_status(None) always raises AttributeError
         stderr = self._pump_capturing_stderr()
-        self.assertIsNotNone(self.app._pump_job, "事件泵没有续命，界面会永久假死")
-        self.assertIn("AttributeError", stderr, "异常必须打印出来，不能静默吞掉")
+        self.assertIsNotNone(self.app._pump_job, "the event pump didn't reschedule; the UI would freeze forever")
+        self.assertIn("AttributeError", stderr, "the exception must be printed, not silently swallowed")
 
     def test_later_events_still_processed(self):
-        """单个事件失败不连坐：同一轮里后面的事件仍然要被处理。"""
+        """One failing event doesn't take others down: later events in the same round must still be handled."""
         self.app.events.put(("status", None))
-        self.app.events.put(("sys", "标记-1"))
+        self.app.events.put(("sys", "marker-1"))
         self.app.events.put(("status", None))
-        self.app.events.put(("sys", "标记-2"))
+        self.app.events.put(("sys", "marker-2"))
         self._pump_capturing_stderr()
-        self.assertEqual(self.app.tip_var.get(), "标记-2")
-        self.assertEqual(self.app.events.qsize(), 0, "队列应被泵空")
+        self.assertEqual(self.app.tip_var.get(), "marker-2")
+        self.assertEqual(self.app.events.qsize(), 0, "the queue should be pumped empty")
 
     def test_next_pass_still_runs(self):
-        """下一拍照常消费新事件（模拟 after 到期后的再次进入）。"""
+        """The next tick consumes new events as usual (simulates re-entry after the after() timer fires)."""
         self.app.events.put(("status", None))
         self._pump_capturing_stderr()
-        self.app.events.put(("sys", "第二拍"))
+        self.app.events.put(("sys", "second tick"))
         self._pump_capturing_stderr()
-        self.assertEqual(self.app.tip_var.get(), "第二拍")
+        self.assertEqual(self.app.tip_var.get(), "second tick")
         self.assertIsNotNone(self.app._pump_job)
 
     def test_chart_redraw_error_keeps_pump_alive(self):
-        """图表重绘抛异常同样不能停摆（重排已在它之前完成）。"""
+        """An exception while redrawing the chart must not stop it either (rescheduling already happened before it)."""
         original = self.app._redraw_chart
 
         def boom() -> None:
-            raise RuntimeError("模拟重绘失败")
+            raise RuntimeError("simulated redraw failure")
 
         self._cancel_pending()
         self.app._redraw_chart = boom
@@ -98,7 +98,7 @@ class TestPumpSurvivesHandlerError(unittest.TestCase):
                 self.app._pump()
         finally:
             self.app._redraw_chart = original
-        self.assertIsNotNone(self.app._pump_job, "重绘异常后事件泵仍须续命")
+        self.assertIsNotNone(self.app._pump_job, "the event pump must still reschedule after a redraw exception")
         self.assertFalse(self.app._chart_dirty)
 
 

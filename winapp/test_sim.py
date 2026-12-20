@@ -1,4 +1,4 @@
-"""模拟设备：实测命令集、热学行为、阶段推进、状态解码、断链模拟、端到端。"""
+"""Simulated device: measured command set, thermal behaviour, stage progression, status decoding, disconnect simulation, end to end."""
 import asyncio
 import os
 import tempfile
@@ -39,7 +39,7 @@ class TestSimCommands(unittest.TestCase):
         self.assertEqual(self.core.t5, 60)
 
     def test_stop_by_setting_target_below_current(self):
-        """真机实测：把 T5 设到低于当前温度就等于停止加热（功率归零、温度回落）。"""
+        """Measured on the real device: setting T5 below the current temperature is the same as stopping heating (power to zero, temperature falls)."""
         core = Hp20SimCore()
         core.handle(req(hc.CMD_SET_PREHEAT, bytes((0,))))
         core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,)) + hc.pack_i16(60)))
@@ -50,13 +50,13 @@ class TestSimCommands(unittest.TestCase):
 
         core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,)) + hc.pack_i16(0)))
         core.tick(0.05)
-        self.assertEqual(core.output_power_w, 0, "目标置 0 后功率应立刻归零")
+        self.assertEqual(core.output_power_w, 0, "power should drop to zero right after the target is set to 0")
         for _ in range(40):
             core.tick(0.05)
-        self.assertLess(core.temp, temp_before, "温度应开始回落")
+        self.assertLess(core.temp, temp_before, "the temperature should start to fall")
         status = hc.parse_realtime(core.status_payload())
         self.assertEqual(status.target_temp, 0)
-        self.assertEqual(status.mode_name, "加热")   # 模式不因停热而改变
+        self.assertEqual(status.mode_name, "Heating")   # stopping heat doesn't change the mode
 
     def test_reflow_and_repair_roundtrip(self):
         curve = [100, 10, 120, 20, 140, 30, 60, 40]
@@ -74,17 +74,17 @@ class TestSimCommands(unittest.TestCase):
         self.assertEqual(hc.decode_name(frame.payload), "MY-HP20")
 
     def test_preheat_sets_target_to_that_channel_preset(self):
-        """实测：0x05 [ch] 会把目标温度改写成该挡位预设（自定义目标必须在它之后发）。"""
+        """Measured: 0x05 [ch] rewrites the target to that channel's preset (a custom target must be sent after it)."""
         self.core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,))
                              + hc.pack_i16(80)))
         self.core.handle(req(hc.CMD_SET_PREHEAT, bytes((2,))))
         self.assertEqual((self.core.mode, self.core.channel, self.core.heating),
                          (hc.MODE_HEATING, 2, True))
-        self.assertEqual(self.core.t5, self.core.presets[2])   # 300，而不是 80
+        self.assertEqual(self.core.t5, self.core.presets[2])   # 300, not 80
         self.assertEqual(self.core.goal, float(self.core.presets[2]))
 
     def test_custom_target_after_channel_wins(self):
-        """先选挡位、再下发自定义目标 -> 目标以自定义为准（H 阶段修复的正是这个顺序）。"""
+        """Select the channel first, then send the custom target -> the custom target wins (exactly the order fixed in phase H)."""
         self.core.handle(req(hc.CMD_SET_PREHEAT, bytes((0,))))
         self.assertEqual(self.core.t5, self.core.presets[0])
         self.core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,))
@@ -93,7 +93,7 @@ class TestSimCommands(unittest.TestCase):
         self.assertEqual(self.core.goal, 120.0)
 
     def test_timer_counts_down_in_64_base_units(self):
-        """模拟设备：20 min 超时 = 1280（64 进制），每真实秒 -1；停热后回到哨兵 OFF。"""
+        """Simulated device: 20 min timeout = 1280 (base 64), -1 per real second; after stopping heat it returns to the OFF sentinel."""
         core = Hp20SimCore()
         core.handle(req(hc.CMD_SET_PREHEAT, bytes((0,))))
         self.assertEqual(Hp20SimCore.TIMER_START_PACKED, 20 * 64)
@@ -103,20 +103,20 @@ class TestSimCommands(unittest.TestCase):
             core.tick(1.0)
             text = hc.parse_realtime(core.status_payload()).timer_text
             seen.append(text)
-            self.assertNotEqual(text, "OFF", "模拟设备不该产出非法秒")     # SS=60..63 被跳过
+            self.assertNotEqual(text, "OFF", "the simulated device must not produce invalid seconds")     # SS=60..63 are skipped
             self.assertRegex(text, r"^\d{2}:[0-5]\d$")
-        self.assertLess(seen[-1], seen[0], "计时必须单调递减")
+        self.assertLess(seen[-1], seen[0], "the timer must decrease monotonically")
         self.assertEqual(seen[0], "19:59")
         core.handle(req(hc.CMD_SET_PREHEAT, bytes((hc.STOP_CHANNEL,))))
         self.assertEqual(hc.parse_realtime(core.status_payload()).timer_text, "OFF")
 
     def test_stop_channel_reports_t4_field(self):
-        """停止后状态里的挡位字段 = 3（T4），设备物理面板显示 T3。"""
+        """After stopping, the channel field in the status = 3 (T4); the device's physical panel shows T3."""
         self.core.handle(req(hc.CMD_SET_PREHEAT, bytes((hc.STOP_CHANNEL,))))
         status = hc.parse_realtime(self.core.status_payload())
         self.assertEqual(status.channel_or_stage, hc.STOP_CHANNEL)
         self.assertEqual(status.slot_name, "T4")
-        self.assertEqual(status.slot_text, "T4（停止通道）")
+        self.assertEqual(status.slot_text, "T4 (stop channel)")
         self.assertEqual(status.target_temp, 0)
         self.assertFalse(self.core.heating)
 
@@ -128,7 +128,7 @@ class TestSimCommands(unittest.TestCase):
         one = framing.parse_frame(self.core.handle(frame, "one")[0])
         empty = framing.parse_frame(self.core.handle(frame, "empty")[0])
         echo = framing.parse_frame(self.core.handle(frame, "echo")[0])
-        self.assertEqual(one.payload, b"\x00")     # 真机实测 1 字节
+        self.assertEqual(one.payload, b"\x00")     # measured on the real device: 1 byte
         self.assertEqual(empty.payload, b"")
         self.assertEqual(echo.payload, bytes((0,)))
         self.assertEqual(SimTransport().ack_payload, "one")
@@ -141,7 +141,7 @@ class TestSimPhysics(unittest.TestCase):
                            + hc.pack_i16(200)))
         core.handle(req(hc.CMD_SET_PREHEAT, bytes((0,))))
         core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,))
-                           + hc.pack_i16(200)))     # 自定义目标在选挡位之后
+                           + hc.pack_i16(200)))     # custom target after selecting the channel
         for _ in range(400):
             core.tick(0.02)
         self.assertGreater(core.temp, 60.0)
@@ -164,7 +164,7 @@ class TestSimPhysics(unittest.TestCase):
         self.assertEqual((core.mode, core.stage), (hc.MODE_REFLOW, 0))
         self.assertEqual(core.goal, float(core.reflow[0]))
         seen = []
-        for _ in range(700):        # 真机默认 120+90+60+300 = 570 s
+        for _ in range(700):        # real-device defaults 120+90+60+300 = 570 s
             core.tick(1.0)
             seen.append(core.stage)
         self.assertEqual(core.mode, hc.MODE_IDLE)
@@ -188,28 +188,28 @@ class TestSimStatusPayload(unittest.TestCase):
                            + hc.pack_i16(120)))
         core.handle(req(hc.CMD_SET_PREHEAT, bytes((1,))))
         core.handle(req(hc.CMD_SET_THERMOSTAT, bytes((hc.TARGET_INDEX,))
-                           + hc.pack_i16(120)))     # 覆盖挡位预设 = 200
+                           + hc.pack_i16(120)))     # overrides the channel preset = 200
         for _ in range(100):
             core.tick(0.02)
         payload = core.status_payload()
         self.assertEqual(len(payload), 11)
         s = hc.parse_realtime(payload)
         self.assertIsNotNone(s)
-        self.assertEqual(s.current_temp, int(round(core.temp)))   # [0:2] 真实温度
+        self.assertEqual(s.current_temp, int(round(core.temp)))   # [0:2] real temperature
         self.assertEqual(s.input_voltage_raw, Hp20SimCore.INPUT_VOLTAGE_RAW)
         self.assertEqual(s.supply_power_w, 140)
         self.assertEqual(s.output_power_w, core.output_power_w)
         self.assertEqual(s.mode, hc.MODE_HEATING)
-        self.assertEqual(s.mode_name, "加热")
+        self.assertEqual(s.mode_name, "Heating")
         self.assertEqual(s.slot_name, "T2")
         self.assertEqual(s.target_temp, 120)
-        self.assertFalse(s.celsius_bit)          # 真机 bit14 从不置位
+        self.assertFalse(s.celsius_bit)          # bit14 is never set on the real device
         self.assertEqual(s.unit, "℃")
 
     def test_idle_payload(self):
         s = hc.parse_realtime(Hp20SimCore().status_payload())
         self.assertEqual(s.mode, hc.MODE_IDLE)
-        self.assertEqual(s.mode_name, "待机")
+        self.assertEqual(s.mode_name, "Standby")
         self.assertEqual(s.output_power_w, 0)
         self.assertEqual(s.w2, Hp20SimCore.W2_RAW)
         self.assertEqual(s.w2_text, "W2=0x29BF")
@@ -219,8 +219,8 @@ class TestSimStatusPayload(unittest.TestCase):
         core = Hp20SimCore()
         core.enter_reflow()
         s = hc.parse_realtime(core.status_payload())
-        self.assertEqual(s.mode_name, "回流焊")
-        self.assertEqual(s.slot_text, "PH 预热")
+        self.assertEqual(s.mode_name, "Reflow")
+        self.assertEqual(s.slot_text, "PH Preheat")
 
 
 class TestSimDisconnect(unittest.IsolatedAsyncioTestCase):
@@ -230,9 +230,9 @@ class TestSimDisconnect(unittest.IsolatedAsyncioTestCase):
         transport.on_disconnect = seen.append
         await transport.connect()
         self.assertTrue(transport.is_connected)
-        transport.simulate_disconnect("测试掉线")
+        transport.simulate_disconnect("test drop")
         self.assertFalse(transport.is_connected)
-        self.assertEqual(seen, ["测试掉线"])
+        self.assertEqual(seen, ["test drop"])
 
     async def test_write_after_disconnect_raises(self):
         transport = SimTransport()
@@ -252,14 +252,14 @@ class TestSimEndToEnd(unittest.IsolatedAsyncioTestCase):
         device.on_status = statuses.append
         device.on_frame = lambda d, b: frames.append((d, b))
         csv_path = os.path.join(tempfile.mkdtemp(), "curve.csv")
-        recorder = CsvRecorder(csv_path)     # 提前创建：finally 里一定能 close
+        recorder = CsvRecorder(csv_path)     # created early so finally can always close it
         await transport.connect()
         try:
             await device.open()
             self.assertTrue(device.identified)
             self.assertEqual(device.info.device_type, "HP20")
             self.assertEqual(await device.read_presets(), [66, 200, 300, 0])
-            # 走真实顺序：先选挡位、再覆盖自定义目标（H 阶段修复）
+            # follow the real order: select the channel first, then override with the custom target (phase H fix)
             self.assertTrue(await device.start_heating(0, 60))
 
             t0 = asyncio.get_running_loop().time()
@@ -273,7 +273,7 @@ class TestSimEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(len(statuses), 3)
             self.assertGreater(device.status.current_temp, Hp20SimCore.AMBIENT)
             self.assertLessEqual(device.status.current_temp, 60)
-            self.assertEqual(device.status.mode_name, "加热")
+            self.assertEqual(device.status.mode_name, "Heating")
             self.assertEqual(device.status.target_temp, 60)
             self.assertEqual(device.status.input_voltage_raw, 278)
             self.assertEqual(device.status.voltage_text, "27.8V")
@@ -291,16 +291,16 @@ class TestSimEndToEnd(unittest.IsolatedAsyncioTestCase):
             await device.close()
             await transport.disconnect()
         self.assertGreater(rows, 3)
-        self.assertIn("功率占比(%)", recorder.header)     # 表头已中文化
+        self.assertIn("Power share (%)", recorder.header)     # header text is translated
         tx = sum(1 for d, _ in frames if d == "TX")
         rx = sum(1 for d, _ in frames if d == "RX")
         self.assertGreater(tx, 8)
-        self.assertEqual(rx, tx, "模拟设备对每个请求恰好回一帧")
+        self.assertEqual(rx, tx, "the simulated device replies exactly one frame per request")
         self.assertEqual(device.stats.timeouts, 0)
         self.assertEqual(device.stats.empty_acks, 0)
 
     async def test_no_stop_command_in_protocol(self):
-        """U1：协议没有停止命令，设备层也不提供伪造实现。"""
+        """U1: the protocol has no stop command, and the device layer doesn't provide a fake one."""
         device = Hp20Device(SimTransport(), poll_interval=30.0)
         self.assertFalse(hasattr(device, "stop"))
         self.assertFalse(hasattr(device, "emergency_stop"))

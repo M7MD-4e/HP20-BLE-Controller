@@ -1,11 +1,11 @@
-"""O 阶段：轮询/写间隔输入框（手输不生效的 BUG）+ 主界面文案精简的反向断言。"""
+"""Phase O: poll/write-gap entry boxes (BUG: typed values didn't take effect) + negative assertions that the main UI text stays simple."""
 import unittest
 
 import atk_hp20 as app_mod
 
 
 class TestParseInterval(unittest.TestCase):
-    """验收五例 + 边界。"""
+    """The five acceptance cases + boundaries."""
 
     def test_plain_integer(self):
         self.assertEqual(app_mod.parse_interval("1", 0.05, 5.0), 1.0)
@@ -41,15 +41,15 @@ class TestParseInterval(unittest.TestCase):
 
 
 def _app_or_skip(test):
-    """需要能创建 Tk 窗口；无显示环境就跳过。"""
+    """Needs to be able to create a Tk window; skipped without a display."""
     import tkinter as tk
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
-    # 测试里不要自动连接（否则退出时会有在途协程告警）
+    # don't auto-connect in tests (otherwise there are in-flight coroutine warnings at exit)
     original = app_mod.should_auto_connect
     app_mod.should_auto_connect = lambda _opts: False
     try:
@@ -61,7 +61,7 @@ def _app_or_skip(test):
 
 
 class TestIntervalEntryCommits(unittest.TestCase):
-    """验收：模拟 <Return> 后设备层 poll_interval 真的变成输入值。"""
+    """Acceptance: after a simulated <Return>, the device layer's poll_interval really becomes the typed value."""
 
     def setUp(self):
         self.root, self.app = _app_or_skip(self)
@@ -74,7 +74,7 @@ class TestIntervalEntryCommits(unittest.TestCase):
                 pass
 
     def _press_return(self, widget) -> None:
-        """Tk 的按键事件需要焦点，否则 event_generate 会被丢弃。"""
+        """Tk key events need focus, otherwise event_generate is dropped."""
         widget.focus_force()
         self.root.update()
         widget.event_generate("<Return>", when="now")
@@ -97,9 +97,9 @@ class TestIntervalEntryCommits(unittest.TestCase):
         before = self.app.device.poll_interval
         self.app.poll_var.set("9")
         self._press_return(self.app.poll_spin)
-        self.assertEqual(self.app.device.poll_interval, before, "越界值不能生效")
-        self.assertEqual(self.app.poll_var.get(), f"{before:.3f}", "显示要回退成生效值")
-        self.assertIn("回退", self.app.tip_var.get())
+        self.assertEqual(self.app.device.poll_interval, before, "an out-of-range value must not take effect")
+        self.assertEqual(self.app.poll_var.get(), f"{before:.3f}", "the display must revert to the value in effect")
+        self.assertIn("reverted", self.app.tip_var.get())
 
     def test_garbage_reverts(self):
         before = self.app.device.poll_interval
@@ -115,7 +115,7 @@ class TestIntervalEntryCommits(unittest.TestCase):
 
 
 class TestMonitorLayout(unittest.TestCase):
-    """验收：CSV 控件在监控页；主界面文案不含技术细节。"""
+    """Acceptance: the CSV controls are on the monitor tab; the main UI text has no technical details."""
 
     def setUp(self):
         self.root, self.app = _app_or_skip(self)
@@ -154,7 +154,7 @@ class TestMonitorLayout(unittest.TestCase):
 
     def test_csv_controls_live_in_monitor_tab(self):
         chain = self._ancestors(self.app.csv_btn)
-        self.assertIn(self.app.monitor_tab, chain, "开始/停止记录应在实时监控页")
+        self.assertIn(self.app.monitor_tab, chain, "Start/Stop recording should be on the live monitor tab")
         self.assertIn(self.app.monitor_tab, self._ancestors(self.app.poll_spin))
 
     def test_csv_format_choices_are_short(self):
@@ -167,23 +167,23 @@ class TestMonitorLayout(unittest.TestCase):
                 except Exception:  # noqa: BLE001
                     pass
         self.assertIsNotNone(box_values)
-        self.assertEqual(box_values, ("完整", "简洁"))
+        self.assertEqual(box_values, ("Full", "Compact"))
 
     def test_main_ui_has_no_protocol_details(self):
-        """反向断言：主界面不允许出现字段偏移/位运算/内部原值。"""
+        """Negative assertion: the main UI must not show field offsets / bit operations / internal raw values."""
         s = self.app.device.status
         self.app._on_status(self._sample_status())
         texts = " ".join(self._descendant_texts(self.app.monitor_tab))
-        for banned in ("payload[", "W1&", "0x7F", "风扇 不可读", "W2=", "bit13"):
-            self.assertNotIn(banned, texts, f"主界面不应出现 {banned}")
-        self.assertIn("当前温度", texts)
-        self.assertIn("目标温度", texts)
-        self.assertIn("模式", texts)
+        for banned in ("payload[", "W1&", "0x7F", "fan unreadable", "W2=", "bit13"):
+            self.assertNotIn(banned, texts, f"the main UI must not show {banned}")
+        self.assertIn("Current temperature", texts)
+        self.assertIn("Target temperature", texts)
+        self.assertIn("Mode", texts)
 
     def test_diagnostic_panel_keeps_raw_values(self):
-        """被移出主界面的原值要能在设备页「诊断详情」的字段解析表里看到。
+        """Raw values removed from the main UI must be visible in the field decode table under "Diagnostics" on the device tab.
 
-        （R 阶段：用户要求删掉开头那行「W2 = 0x… 低6位…」，原值改由字段表承载。）
+        (Phase R: the user asked to remove the leading "W2 = 0x… low 6 bits…" line; the raw value now lives in the field table.)
         """
         import hp20_commands as hc
         payload = hc.build_realtime_payload(
@@ -192,10 +192,10 @@ class TestMonitorLayout(unittest.TestCase):
             output_state_raw=0x02)
         self.app._handle_event("frame", ("RX", hc.response_frame(hc.CMD_REALTIME, payload)))
         text = self.app._debug_snapshot()
-        self.assertIn("W2 计时", text)
+        self.assertIn("W2 timer", text)
         self.assertIn("i16le", text)
-        self.assertIn("0X0500=1280", text.upper())   # W2=1280 的原始值
-        self.assertIn("20:00", text)               # 64 进制解码
+        self.assertIn("0X0500=1280", text.upper())   # raw value of W2=1280
+        self.assertIn("20:00", text)               # base-64 decode
 
     @staticmethod
     def _sample_status():

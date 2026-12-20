@@ -1,64 +1,64 @@
-# packaging/ —— 打包与自动构建
+# packaging/ — packaging and automated builds
 
-这个目录只放**打包相关**的东西，业务代码仍在 `winapp/`。
+This folder holds only **packaging-related** files; the app code is still in `winapp/`.
 
-## 日常：一条命令出 exe
+## Everyday: one command builds the exe
 
-    # 在项目根目录执行（会先跑单测与自检，全绿才打包）
+    # Run from the project root (unit tests and the self-test run first; it only packages if everything is green)
     powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
-或者直接双击 `packaging\build.bat`（等价，末尾带 pause，方便看结果）。
+Or just double-click `packaging\build.bat` (same thing, with a pause at the end so you can read the result).
 
-产物：
+Output:
 
-| 文件 | 类型 | 用途 |
+| File | Type | Use |
 |---|---|---|
-| `dist\HP20上位机.exe` | 无控制台 | 双击即用 |
-| `dist\hp20-cli.exe` | 带控制台 | `--probe` / `--selftest` / `--sim` / `--scan-only` |
+| `dist\HP20-Controller.exe` | no console | double-click to use |
+| `dist\hp20-cli.exe` | console | `--probe` / `--selftest` / `--sim` / `--scan-only` |
 
-## 常用参数
+## Common parameters
 
-| 参数 | 作用 |
+| Parameter | Effect |
 |---|---|
-| `-SkipTests` | 跳过单元测试（只改界面文案、需要快速重打包时用） |
-| `-SkipTests -SkipSelftest` | 跳过全部检查，直接打包 |
-| `-NoClean` | 不删 `build/` 与 `dist/`（增量更快，但要小心残留旧产物） |
-| `-VerifyOnly` | 不构建，只验证 `dist/` 里已有产物 |
-| `-Python <路径>` | 指定解释器（默认 PATH 里的 python，找不到则用 DSH 捆绑 Python） |
+| `-SkipTests` | skip the unit tests (for a quick repackage after changing only UI text) |
+| `-SkipTests -SkipSelftest` | skip all checks and package straight away |
+| `-NoClean` | don't delete `build/` and `dist/` (faster incremental builds, but watch out for stale output) |
+| `-VerifyOnly` | don't build; only verify the output already in `dist/` |
+| `-Python <path>` | interpreter to use (default: python on PATH; if not found, the DSH-bundled Python) |
 
-## 脚本做了什么
+## What the script does
 
-1. 选解释器
-2. 缺 PyInstaller 就装（失败自动重试一次）
-3. `unittest` 全绿才继续
-4. `--selftest` 44 项通过才继续
-5. 清理 + `PyInstaller packaging/hp20.spec`
-6. `packaging/verify_dist.py` 验证产物（体积、PYZ 内省、CLI 自检）
-7. 打印产物清单
+1. Picks the interpreter
+2. Installs PyInstaller if it's missing (retries once on failure)
+3. Continues only if `unittest` is all green
+4. Continues only if all 44 `--selftest` steps pass
+5. Cleans up + `PyInstaller packaging/hp20.spec`
+6. Verifies the output with `packaging/verify_dist.py` (sizes, PYZ inspection, CLI self-test)
+7. Prints the list of outputs
 
-任何一步失败都会标红并**中止**，不会产出“看起来成功”的 exe。
+Any failing step is shown in red and **aborts** the build, so it never produces an exe that only "looks successful".
 
-## 加功能 / 修 bug 的推荐流程
+## Recommended workflow for adding features / fixing bugs
 
-    1. 改 winapp/ 里的代码（新逻辑尽量落纯函数：hp20_commands.py / framediag.py / chart.py 这类无 Tk 依赖的模块）
-    2. 在 winapp/test_*.py 里补或改测试        <- 打包脚本先跑测试，红的出不了包
-    3. powershell ... -SkipSelftest            <- 快速迭代时先只跑单测
-    4. powershell ...                          <- 交付前跑全套
-    5. dist\hp20-cli.exe --probe <地址>        <- 真机只读确认
+    1. Change the code in winapp/ (put new logic in pure functions where possible: Tk-free modules such as hp20_commands.py / framediag.py / chart.py)
+    2. Add or update tests in winapp/test_*.py      <- the build script runs the tests first; red tests mean no package
+    3. powershell ... -SkipSelftest                  <- while iterating quickly, run only the unit tests
+    4. powershell ...                                <- run the full set before delivering
+    5. dist\hp20-cli.exe --probe <address>           <- read-only confirmation on the real device
 
-## 为什么是两个 exe
+## Why two exes
 
-无控制台（windowed）的 exe 里 `print` 没有去处，`--probe` / `--selftest` 会“跑了但看不到任何输出”。
-与其在业务代码里塞 `AttachConsole` 之类的魔法，不如同一份代码出两个 target：GUI 给日常，CLI 给排障。
+In a windowed (no console) exe, `print` has nowhere to go, so `--probe` / `--selftest` would "run but show no output at all".
+Rather than putting `AttachConsole`-style tricks in the app code, the same code builds two targets: the GUI for everyday use, the CLI for troubleshooting.
 
-## 打包雷区（历史踩过，改 spec 前先读）
+## Packaging pitfalls (learned the hard way; read before changing the spec)
 
-1. **`winrt` 必须 `collect_all`**：它是命名空间包、投影 `.pyd` 延迟加载，静态分析收不全 → 症状是“exe 能启动但扫不到任何 BLE 设备”。验收标准是 `hp20-cli.exe --scan-only` 能列出设备，不是“打包成功”。
-2. **构建机缺 `USERPROFILE`/`HOME`** 时 PyInstaller 会直接崩（只影响构建，不影响 exe）。
-3. **日志目录**：`logs.default_logs_dir()` 有 `sys.frozen` 分支，打包后落在 **exe 同级 `logs\`**；源码运行行为不变，有两条测试守着。改这块务必手工确认一次日志真的落在 `dist\logs\`。
-4. **测试文件不进包**：`test_*.py` 不被 import，正常不会进；`verify_dist.py` 会直接读成品 exe 的 PYZ 断言“0 个 test_* 模块”，不要删它。
+1. **`winrt` needs `collect_all`**: it is a namespace package whose projection `.pyd` files load lazily, so static analysis misses them. The symptom is "the exe starts but finds no BLE devices". The acceptance test is that `hp20-cli.exe --scan-only` lists devices, not that "packaging succeeded".
+2. **If the build machine has no `USERPROFILE`/`HOME`**, PyInstaller crashes outright (this only affects building, not the exe).
+3. **Logs folder**: `logs.default_logs_dir()` has a `sys.frozen` branch, so once packaged the logs go to **`logs\` next to the exe**; source runs behave as before, guarded by two tests. If you change this, check by hand once that logs really land in `dist\logs\`.
+4. **Test files stay out of the package**: `test_*.py` is never imported, so normally it isn't included; `verify_dist.py` reads the PYZ of the finished exe and asserts "0 test_* modules", so don't delete it.
 
-## 已知未做
+## Known gaps
 
-- 图标（spec 未用 `--icon`）；
-- 代码签名：首次运行 SmartScreen 会提示“未知发布者”，点“更多信息 → 仍要运行”。
+- No icon (the spec doesn't use `--icon`);
+- No code signing: on first run SmartScreen warns about an "unknown publisher"; click "More info → Run anyway".

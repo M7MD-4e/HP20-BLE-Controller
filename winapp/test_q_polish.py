@@ -1,4 +1,4 @@
-"""Q 阶段：用户 6 条打磨需求（坐标轴从 0 / 输入校验 / 诊断面板 / 可取消连接 / 中文表头）。"""
+"""Phase Q: the user's 6 polish requests (axes from 0 / input validation / diagnostics panel / cancellable connect / CSV headers)."""
 import asyncio
 import time
 import unittest
@@ -14,14 +14,14 @@ from test_device import FakeTransport
 
 def sample(temp=50, target=60, power=8):
     return chart.Sample(ts=0.0, temp=temp, target=target, power=power,
-                        w2=1280, mode=2, timer="20:00", mode_text="加热",
-                        timer_label="加热时间")
+                        w2=1280, mode=2, timer="20:00", mode_text="Heating",
+                        timer_label="Heating time")
 
 
-# ----------------------------------------------------------------- 1 坐标轴从 0
+# ----------------------------------------------------------------- 1 axes start at 0
 class TestAxisStartsAtZero(unittest.TestCase):
     def test_local_range_still_starts_at_zero(self):
-        """用户报的现象：数据只在 44~56 之间时，轴变成 44~56 这种局部区间。"""
+        """What the user reported: with data only between 44 and 56, the axis zoomed into 44-56."""
         axis = chart.dual_axis([sample(44), sample(50), sample(56, target=56)])
         self.assertEqual(axis.temp_lo, 0.0)
         self.assertEqual(axis.power_lo, 0.0)
@@ -45,7 +45,7 @@ class TestAxisStartsAtZero(unittest.TestCase):
         self.assertGreaterEqual(axis.power_max, 45)
 
 
-# ----------------------------------------------------------------- 2 温度校验
+# ----------------------------------------------------------------- 2 temperature validation
 class TestClampOrRejectTemp(unittest.TestCase):
     def test_valid_range(self):
         import atk_hp20 as app_mod
@@ -62,16 +62,16 @@ class TestClampOrRejectTemp(unittest.TestCase):
             ok, got, msg = app_mod.clamp_or_reject_temp(text)
             self.assertFalse(ok, text)
             self.assertIsNone(got, text)
-            self.assertIn("40~350", msg, text)
+            self.assertIn("between 40 and 350", msg, text)
 
 
-# ----------------------------------------------------------------- 3 字段校验
+# ----------------------------------------------------------------- 3 field validation
 class TestFieldLimits(unittest.TestCase):
     SPECS = ((hc.REFLOW_FIELDS, [150, 120, 180, 90, 260, 60, 80, 300]),
              (hc.REPAIR_FIELDS, [100, 120, 80, 120, 80, 120, 260, 120]))
 
     def test_every_field_boundaries(self):
-        """每个字段：lo-1 拒 / lo 收 / hi 收 / hi+1 拒（其它字段取合法值）。"""
+        """Each field: lo-1 rejected / lo accepted / hi accepted / hi+1 rejected (other fields take valid values)."""
         for fields, valid in self.SPECS:
             for i, name in enumerate(fields):
                 lo, hi, unit = hc.FIELD_LIMITS[name]
@@ -82,30 +82,30 @@ class TestFieldLimits(unittest.TestCase):
                     ok, msg = hc.validate_fields(values, fields)
                     self.assertEqual(ok, want, f"{name}={value} {msg}")
                     if not want:
-                        self.assertIn(name, msg)
-                        self.assertIn(f"{lo:g}~{hi:g}{unit}", msg)
+                        self.assertIn(hc.field_label(name), msg)
+                        self.assertIn(f"between {lo:g} and {hi:g}{unit}", msg)
 
     def test_wrong_length_rejected(self):
         self.assertFalse(hc.validate_fields([1, 2, 3], hc.REFLOW_FIELDS)[0])
 
     def test_range_text_for_labels(self):
-        self.assertEqual(hc.field_range_text("预热温度"), "预热温度 120–180℃")
-        self.assertEqual(hc.field_range_text("冷却时间"), "冷却时间 300–480s")
+        self.assertEqual(hc.field_range_text("preheat_temp"), "Preheat temp 120–180℃")
+        self.assertEqual(hc.field_range_text("cool_time"), "Cooling time 300–480s")
 
 
-# ----------------------------------------------------------------- 6 CSV 表头
+# ----------------------------------------------------------------- 6 CSV headers
 class TestChineseCsvHeader(unittest.TestCase):
-    EXPECTED = ("时间", "ISO时间", "当前温度(℃)", "目标温度(℃)", "输出功率(W)", "供电功率(W)",
-                "功率占比(%)", "输入电压(0.1V)", "模式", "模式名", "挡位", "输出状态",
-                "W2原始", "计时")
+    EXPECTED = ("Time", "ISO time", "Current temp (℃)", "Target temp (℃)", "Output power (W)", "Supply power (W)",
+                "Power share (%)", "Input voltage (0.1V)", "Mode", "Mode name", "Channel", "Output state",
+                "W2 raw", "Timer")
 
     def test_header_is_chinese_and_ordered(self):
-        self.assertEqual(logs.CSV_HEADER, self.EXPECTED)
-        self.assertEqual(logs.CompactCsvRecorder.header, ("时间", "V(℃)", "A(W)"))
-        self.assertEqual(len(logs.CSV_HEADER), 14)
+        self.assertEqual(logs.csv_header(), self.EXPECTED)
+        self.assertEqual(logs.compact_header(), ("Time", "V(℃)", "A(W)"))
+        self.assertEqual(len(logs.csv_header()), 14)
 
     def test_column_order_unchanged(self):
-        """表头只换文字：同一帧写出来的数值顺序与旧表头一一对应。"""
+        """Only the header text changes: the values written for one frame line up with the old header one for one."""
         import csv as _csv
         import os
         import tempfile
@@ -121,23 +121,23 @@ class TestChineseCsvHeader(unittest.TestCase):
             rows = list(_csv.reader(fh))
         self.assertEqual(tuple(rows[0]), self.EXPECTED)
         row = dict(zip(rows[0], rows[1]))
-        self.assertEqual(row["当前温度(℃)"], "50")
-        self.assertEqual(row["目标温度(℃)"], "60")
-        self.assertEqual(row["输出功率(W)"], "44")
-        self.assertEqual(row["供电功率(W)"], "45")
-        self.assertEqual(row["功率占比(%)"], "97.8")
-        self.assertEqual(row["输入电压(0.1V)"], "271")
-        self.assertEqual(row["模式"], "2")
-        self.assertEqual(row["模式名"], "加热")
-        self.assertEqual(row["挡位"], "0")
-        self.assertEqual(row["输出状态"], "加热模式运行中")
-        self.assertEqual(row["W2原始"], "1229")
-        self.assertEqual(row["计时"], "19:13")
+        self.assertEqual(row["Current temp (℃)"], "50")
+        self.assertEqual(row["Target temp (℃)"], "60")
+        self.assertEqual(row["Output power (W)"], "44")
+        self.assertEqual(row["Supply power (W)"], "45")
+        self.assertEqual(row["Power share (%)"], "97.8")
+        self.assertEqual(row["Input voltage (0.1V)"], "271")
+        self.assertEqual(row["Mode"], "2")
+        self.assertEqual(row["Mode name"], "Heating")
+        self.assertEqual(row["Channel"], "0")
+        self.assertEqual(row["Output state"], "Heating running")
+        self.assertEqual(row["W2 raw"], "1229")
+        self.assertEqual(row["Timer"], "19:13")
 
 
-# ----------------------------------------------------------------- 5 取消连接
+# ----------------------------------------------------------------- 5 cancel connect
 class HangingTransport(FakeTransport):
-    """②直连段永久挂起：模拟「连错设备只能硬等 45s」。"""
+    """Stage ② (direct connect) hangs forever: simulates "connected to the wrong device, can only wait 45s"."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -146,11 +146,11 @@ class HangingTransport(FakeTransport):
         self.closed = 0
 
     async def find_by_address(self, address, timeout=10.0):
-        return None                    # ① 缓存未命中 -> 进 ②
+        return None                    # ① cache miss -> go to ②
 
     async def connect_direct(self, address, timeout=20.0):
         if self.hang:
-            await asyncio.Event().wait()      # 永不返回
+            await asyncio.Event().wait()      # never returns
         await self.connect()
 
     async def disconnect(self):
@@ -178,28 +178,28 @@ class TestCancelConnect(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_interrupts_hanging_stage(self):
         task = asyncio.ensure_future(self.manager.connect())
-        await asyncio.sleep(0.08)                 # 让它进入 ② 并挂住
+        await asyncio.sleep(0.08)                 # let it enter ② and hang
         self.assertEqual(self.manager.state, "connecting")
         self.manager.cancel()
-        ok = await asyncio.wait_for(task, timeout=1.0)     # 1s 内必须结束
+        ok = await asyncio.wait_for(task, timeout=1.0)     # must finish within 1s
         self.assertFalse(ok)
         self.assertEqual(self.manager.state, STATE_IDLE)
-        self.assertGreaterEqual(self.transport.disconnect_calls, 1, "取消必须释放 BLE 客户端")
+        self.assertGreaterEqual(self.transport.disconnect_calls, 1, "cancelling must release the BLE client")
         self.assertTrue(any(e.kind == EVT_CANCELLED for e in self.events))
         cancel_msg = [e for e in self.events if e.kind == EVT_CANCELLED][-1].detail
-        self.assertIn("已取消连接", cancel_msg)
-        self.assertIn("耗时", cancel_msg)
+        self.assertIn("Cancelled connection", cancel_msg)
+        self.assertIn("took", cancel_msg)
 
     async def test_cancel_does_not_trigger_auto_reconnect(self):
         task = asyncio.ensure_future(self.manager.connect())
         await asyncio.sleep(0.08)
         self.manager.cancel()
         await asyncio.wait_for(task, timeout=1.0)
-        self.assertTrue(self.manager._closing, "取消后必须抑制自动重连")
+        self.assertTrue(self.manager._closing, "auto-reconnect must be suppressed after cancelling")
         names = [t.get_name() for t in asyncio.all_tasks()]
         self.assertFalse([n for n in names if "reconnect" in n], names)
         self.assertFalse([e for e in self.events if e.kind.startswith("reconnect")],
-                         f"取消不该产生重连事件: {[e.kind for e in self.events]}")
+                         f"cancelling must not produce reconnect events: {[e.kind for e in self.events]}")
 
     async def test_can_reconnect_immediately_after_cancel(self):
         task = asyncio.ensure_future(self.manager.connect())
@@ -209,7 +209,7 @@ class TestCancelConnect(unittest.IsolatedAsyncioTestCase):
         self.transport.hang = False
         started = time.monotonic()
         self.assertTrue(await asyncio.wait_for(self.manager.connect(), timeout=2.0),
-                        "取消后应立即可以重新连接（不必等 45s 预算）")
+                        "after cancelling it must be possible to connect again immediately (no 45s budget wait)")
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(self.manager.state, STATE_CONNECTED)
 
@@ -220,7 +220,7 @@ def _app_or_skip(test):
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
     original = app_mod.should_auto_connect
@@ -254,18 +254,18 @@ class GuiCase(unittest.TestCase):
 class TestTemperatureInputInGui(GuiCase):
     def test_invalid_reverts_and_does_not_send(self):
         calls = self.capture_submit()
-        self.app.target_var.set("-1")            # 用户实测：-1 曾被当成 655 发出去
+        self.app.target_var.set("-1")            # user tested: -1 used to be sent as 655
         self.app._on_set_target()
-        self.assertEqual(calls, [], "非法温度不能发帧")
-        self.assertEqual(self.app.target_var.get(), "60", "要回退到上一有效值")
-        self.assertIn("40~350", self.app.tip_var.get())
+        self.assertEqual(calls, [], "an invalid temperature must not send a frame")
+        self.assertEqual(self.app.target_var.get(), "60", "must revert to the last valid value")
+        self.assertIn("between 40 and 350", self.app.tip_var.get())
 
     def test_valid_remembers_and_sends(self):
         calls = self.capture_submit()
         self.app.target_var.set("250")
         self.app._on_set_target()
         self.assertEqual(calls[0][1][1], 250)
-        self.app.target_var.set("abc")           # 回退到刚才那个有效值
+        self.app.target_var.set("abc")           # reverts to the valid value just entered
         self.app._on_set_target()
         self.assertEqual(self.app.target_var.get(), "250")
         self.assertEqual(len(calls), 1)
@@ -276,7 +276,7 @@ class TestTemperatureInputInGui(GuiCase):
         self.app._on_write_preset(0)
         self.assertEqual(calls, [])
         self.assertEqual(self.app.preset_vars[0].get(), "--")
-        self.assertIn("40~350", self.app.tip_var.get())
+        self.assertIn("between 40 and 350", self.app.tip_var.get())
 
     def test_preset_out_of_low_bound(self):
         calls = self.capture_submit()
@@ -292,13 +292,13 @@ class TestFieldValidationInGui(GuiCase):
         for var, value in zip(self.app.reflow_vars, valid):
             var.set(str(value))
         self.app._on_write_reflow()
-        self.assertEqual(len(calls), 1, "全合法要发")
+        self.assertEqual(len(calls), 1, "all valid -> must send")
         calls.clear()
-        self.app.reflow_vars[6].set("40")        # 冷却温度 50~80℃
+        self.app.reflow_vars[6].set("40")        # cooling temp 50-80℃
         self.app._on_write_reflow()
-        self.assertEqual(calls, [], "一个字段越界就整条不发")
-        self.assertIn("冷却温度", self.app.tip_var.get())
-        self.assertIn("50~80℃", self.app.tip_var.get())
+        self.assertEqual(calls, [], "one field out of range -> nothing is sent")
+        self.assertIn("Cooling temp", self.app.tip_var.get())
+        self.assertIn("between 50 and 80℃", self.app.tip_var.get())
 
     def test_repair_whole_command_blocked(self):
         calls = self.capture_submit()
@@ -308,10 +308,10 @@ class TestFieldValidationInGui(GuiCase):
         self.app._on_write_repair()
         self.assertEqual(len(calls), 1)
         calls.clear()
-        self.app.repair_vars[7].set("301")       # 植球时间 10~300s
+        self.app.repair_vars[7].set("301")       # reballing time 10-300s
         self.app._on_write_repair()
         self.assertEqual(calls, [])
-        self.assertIn("植球时间", self.app.tip_var.get())
+        self.assertIn("Reballing time", self.app.tip_var.get())
 
     def test_labels_show_ranges(self):
         texts = []
@@ -328,8 +328,8 @@ class TestFieldValidationInGui(GuiCase):
 
         walk(self.app.notebook)
         joined = " ".join(texts)
-        for expected in ("预热温度 120–180℃", "冷却时间 300–480s",
-                         "除胶(Debond)温度 60–150℃", "植球(Reballing)时间 10–300s"):
+        for expected in ("Preheat temp 120–180℃", "Cooling time 300–480s",
+                         "Debond temp 60–150℃", "Reballing time 10–300s"):
             self.assertIn(expected, joined)
 
 
@@ -337,29 +337,29 @@ class TestConnectButtonCancel(GuiCase):
     def test_connecting_shows_cancel_and_is_clickable(self):
         self.app._connecting = True
         self.app._refresh_buttons()
-        self.assertEqual(self.app.connect_btn.cget("text"), "取消连接")
+        self.assertEqual(self.app.connect_btn.cget("text"), "Cancel connect")
         self.assertEqual(str(self.app.connect_btn.cget("state")), "normal")
         self.app._connecting = False
         self.app._refresh_buttons()
-        self.assertEqual(self.app.connect_btn.cget("text"), "连接")
+        self.assertEqual(self.app.connect_btn.cget("text"), "Connect")
 
     def test_click_while_connecting_requests_cancel_on_io_thread(self):
         queued = []
         self.app.runner.call_soon = lambda fn, *a: queued.append((fn, a))
         self.app._connecting = True
         self.app._on_connect()
-        self.assertEqual(len(queued), 1, "连接中点击 = 取消，不能再发起一次连接")
+        self.assertEqual(len(queued), 1, "a click while connecting = cancel; it must not start another connect")
         self.assertEqual(queued[0][0], self.app.conn.cancel)
 
     def test_cancelled_event_restores_ui(self):
         self.app._connecting = True
         self.app._refresh_buttons()
         self.app._on_conn_event(ConnectEvent(time.time(), "cancelled",
-                                            "已取消连接（耗时 0.4s）"))
+                                            "Cancelled connection (took 0.4s)"))
         self.assertFalse(self.app._connecting)
-        self.assertEqual(self.app.connect_btn.cget("text"), "连接")
+        self.assertEqual(self.app.connect_btn.cget("text"), "Connect")
         self.assertEqual(str(self.app.connect_btn.cget("state")), "normal")
-        self.assertIn("已取消连接", self.app.tip_var.get())
+        self.assertIn("Cancelled connection", self.app.tip_var.get())
 
 
 if __name__ == "__main__":

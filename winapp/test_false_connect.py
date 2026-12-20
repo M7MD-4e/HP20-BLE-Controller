@@ -1,8 +1,8 @@
-"""P0-C 假连接成功：识别失败 / 识别成非 HP20 都不能判 CONNECTED。
+"""P0-C false connect success: failed identification / identified as non-HP20 must not count as CONNECTED.
 
-修复前三处：`device.open()` 在识别失败时照常返回（上层于是发绿灯）；`_blocked` 置位后
-open()/close() 都不复位（先连错一次，换回真机也「显示识别成功、命令全被静默丢弃」）；
-无地址无名字时直接 connect(`found[0]`)，即 RSSI 最强的任意 BLE 设备。
+Three places before the fix: `device.open()` returned normally when identification failed (so the layer above showed green); once `_blocked`
+was set, neither open() nor close() reset it (connect to the wrong device once, then the real one "shows identified, but every command is silently dropped");
+with no address or name it connected straight to `found[0]`, i.e. whichever BLE device had the strongest RSSI.
 """
 import unittest
 
@@ -13,12 +13,12 @@ from hp20_device import Hp20Device
 from test_device import FakeTransport
 from transport import ScanResult
 
-EL15 = bytes((0x07, 0x03))          # 设备头 0x0307 -> 非 HP20
+EL15 = bytes((0x07, 0x03))          # device header 0x0307 -> not HP20
 HP20 = bytes((hc.DEV_ID, hc.FAMILY))
 
 
 class TestPickUniqueCandidate(unittest.TestCase):
-    """纯函数：无地址/无名字时只接受「唯一候选」。"""
+    """Pure function: with no address/name only a "single candidate" is accepted."""
 
     def make(self, n):
         return [ScanResult(f"AA:BB:CC:DD:EE:{i:02X}", f"dev{i}", -40 - i, "ble")
@@ -33,7 +33,7 @@ class TestPickUniqueCandidate(unittest.TestCase):
         self.assertIs(pick_unique_candidate(found), found[0])
 
     def test_multiple_candidates_are_not_auto_picked(self):
-        """以前返回 found[0]（RSSI 最强的任意设备）—— 这就是连错设备的入口。"""
+        """It used to return found[0] (the strongest-RSSI device of any kind): that's how the wrong device got connected."""
         self.assertIsNone(pick_unique_candidate(self.make(2)))
         self.assertIsNone(pick_unique_candidate(self.make(5)))
 
@@ -61,29 +61,29 @@ class TestOpenReturnsVerdict(DeviceOpenCase):
 
     async def test_not_hp20_opens_false(self):
         self.transport.identify_payload = EL15
-        self.assertFalse(await self.device.open(), "非 HP20 不能返回成功")
+        self.assertFalse(await self.device.open(), "a non-HP20 must not return success")
         self.assertEqual(self.device.open_failure, "not_hp20")
-        self.assertFalse(self.device.polling, "没识别成功就不该启动轮询")
+        self.assertFalse(self.device.polling, "polling must not start without a successful identification")
 
     async def test_no_reply_opens_false(self):
         self.transport.drop[hc.CMD_IDENTIFY] = 1
-        self.assertFalse(await self.device.open(), "识别无应答不能返回成功")
+        self.assertFalse(await self.device.open(), "no identify reply must not return success")
         self.assertEqual(self.device.open_failure, "no_reply")
         self.assertFalse(self.device.identified)
 
 
 class TestBlockedReset(DeviceOpenCase):
     async def test_wrong_device_then_real_device_recovers(self):
-        """先连错（EL15）再连对（HP20）：_blocked 必须复位，命令要能真的发出去。"""
+        """Wrong device first (EL15), then the right one (HP20): _blocked must reset and commands must really go out."""
         self.transport.identify_payload = EL15
         self.assertFalse(await self.device.open())
-        self.assertTrue(self.device._blocked, "非 HP20 应停发命令")
+        self.assertTrue(self.device._blocked, "non-HP20 should stop sending commands")
         await self.device.close()
 
         self.transport.identify_payload = HP20
-        self.assertTrue(await self.device.open(), "换回真机必须能重新识别成功")
-        self.assertFalse(self.device._blocked, "_blocked 未复位 -> 命令会被静默丢弃")
-        self.assertIsNotNone(await self.device.read_presets(), "复位后命令要能下发")
+        self.assertTrue(await self.device.open(), "switching back to the real device must identify successfully again")
+        self.assertFalse(self.device._blocked, "_blocked not reset -> commands would be silently dropped")
+        self.assertIsNotNone(await self.device.read_presets(), "after the reset commands must go out")
 
 
 class ManagerCase(unittest.IsolatedAsyncioTestCase):
@@ -110,22 +110,22 @@ class ManagerCase(unittest.IsolatedAsyncioTestCase):
 
 class TestConnectVerdict(ManagerCase):
     async def test_identify_no_reply_is_not_connected(self):
-        # max_retries 下界是 1（首次 + 1 次重试），所以要让每一次识别都无应答
+        # max_retries has a lower bound of 1 (first try + 1 retry), so every identify attempt must get no reply
         self.transport.drop[hc.CMD_IDENTIFY] = 9
-        self.assertFalse(await self.manager.connect(), "识别无应答必须判连接失败")
+        self.assertFalse(await self.manager.connect(), "no identify reply must count as a failed connect")
         self.assertEqual(self.manager.state, STATE_FAILED)
-        self.assertNotIn(EVT_CONNECT_OK, self.kinds(), "不能发绿灯事件")
-        self.assertTrue(any("未识别为 HP20" in e.detail for e in self.events))
+        self.assertNotIn(EVT_CONNECT_OK, self.kinds(), "no green-light event may be sent")
+        self.assertTrue(any("not identified as an HP20" in e.detail for e in self.events))
 
     async def test_non_hp20_is_not_connected(self):
         self.transport.identify_payload = EL15
-        self.assertFalse(await self.manager.connect(), "非 HP20 必须判连接失败")
+        self.assertFalse(await self.manager.connect(), "a non-HP20 must count as a failed connect")
         self.assertEqual(self.manager.state, STATE_FAILED)
         self.assertNotIn(EVT_CONNECT_OK, self.kinds())
-        self.assertTrue(any("未识别为 HP20" in e.detail for e in self.events))
+        self.assertTrue(any("not identified as an HP20" in e.detail for e in self.events))
 
     async def test_recovers_after_wrong_device(self):
-        """先连错再连对：第二次必须成功、且命令能下发（_blocked 复位）。"""
+        """Wrong device first, then the right one: the second must succeed and commands must go out (_blocked reset)."""
         self.transport.identify_payload = EL15
         self.assertFalse(await self.manager.connect())
         self.transport.identify_payload = HP20
@@ -138,17 +138,17 @@ class TestConnectVerdict(ManagerCase):
 
 class TestNoBlindConnect(ManagerCase):
     async def test_two_candidates_are_not_auto_connected(self):
-        """扫到两台设备且没给地址/名字：不连，交给用户选。"""
+        """Two devices found and no address/name given: don't connect, let the user choose."""
         self.transport.scan_results_override = [
             ScanResult("AA:BB:CC:DD:EE:01", "HP20-A", -40, "ble"),
             ScanResult("AA:BB:CC:DD:EE:02", "HP20-B", -70, "ble"),
         ]
         self.assertFalse(await self.manager.connect())
-        self.assertEqual(self.transport.connect_calls, 0, "不该盲连任何一台")
+        self.assertEqual(self.transport.connect_calls, 0, "must not connect blindly to either one")
         self.assertEqual(self.manager.state, STATE_FAILED)
 
     async def test_single_candidate_still_connects(self):
-        """唯一候选（模拟设备/只有一个广播源）仍然自动连 —— --sim --smoke 依赖它。"""
+        """A single candidate (simulated device / only one advertiser) still auto-connects: --sim --smoke relies on it."""
         self.transport.scan_results_override = [
             ScanResult("AA:BB:CC:DD:EE:01", "HP20-A", -40, "ble")]
         self.assertTrue(await self.manager.connect())

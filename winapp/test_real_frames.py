@@ -1,8 +1,8 @@
-"""真机实测帧回归夹具。
+"""Regression fixtures from frames captured on the real device.
 
-数据来源：2026-10-17 在真机 HP20（AA:BB:CC:DD:EE:FF，广播名 HP20）上与 A1 协议交叉验证的抓包。
-整帧三条是实测原样；预设/回流/维修只有 payload 字节，帧由本实现编码器补 LRC 生成，
-因此这里断言的是「payload 解码结果」，LRC 正确性由另外三条实测整帧覆盖。
+Source: captures taken on 2026-10-17 on a real HP20 (AA:BB:CC:DD:EE:FF, advertised name HP20), cross-checked against the A1 protocol.
+The three whole frames are exactly as measured; presets/reflow/repair only have payload bytes, and their frames are produced by this encoder with the LRC added,
+so these assert the "payload decode result"; LRC correctness is covered by the three measured whole frames.
 """
 import asyncio
 import re
@@ -16,9 +16,9 @@ from test_device import FakeTransport
 REAL_IDENTIFY_RX = "DF FF FF 00 02 09 02 16"
 REAL_WRITE_ACK_RX = "DF 09 02 03 01 00 12"
 REAL_STATUS_RX = "DF 09 02 0A 0B 2C 00 41 C8 00 00 02 FA 0C A2 03 1F"
-# F 阶段真机帧（lead 在 60℃/目标 60℃/功率 6 时抓的）：W2=0x29BF，按 MM:SS 会算出 38:63（非法）
+# Phase F real-device frame (captured at 60℃/target 60℃/power 6): W2=0x29BF, read as MM:SS it gives 38:63 (invalid)
 REAL_STATUS_RX_W2_29BF = "DF 09 02 0A 0B 3C 00 41 C8 00 02 06 3C 20 BF 29 70"
-# G 阶段真机帧（换 140W/27.8V 电源后）：66℃ / 供电140 / 输入27.8V / 输出11W / 目标66 / T1 / mode2
+# Phase G real-device frame (after switching to a 140W/27.8V supply): 66℃ / supply 140 / input 27.8V / output 11W / target 66 / T1 / mode2
 REAL_STATUS_RX_G = "DF 09 02 0A 0B 42 00 8C 16 01 02 0B 42 20 BF 29 C5"
 REAL_PRESETS_PAYLOAD = "64 00 C8 00 2C 01 00 00"                                  # 100/200/300/0
 REAL_REFLOW_PAYLOAD = "96 00 78 00 B4 00 5A 00 04 01 3C 00 50 00 2C 01"           # 150/120 180/90 260/60 80/300
@@ -34,7 +34,7 @@ class TestRealIdentifyFrame(unittest.TestCase):
     def test_frame_parses_with_ff_header(self):
         frame = framing.parse_frame(hx(REAL_IDENTIFY_RX))
         self.assertEqual(frame.header, framing.RESP_HEADER)
-        self.assertEqual(frame.dev_header, 0xFFFF)      # 真机识别应答设备头是 FF FF
+        self.assertEqual(frame.dev_header, 0xFFFF)      # the real device's identify reply has device header FF FF
         self.assertEqual(frame.cmd, hc.CMD_IDENTIFY)
         self.assertEqual(framing.to_hex(frame.payload), "09 02")
 
@@ -44,7 +44,7 @@ class TestRealIdentifyFrame(unittest.TestCase):
 
     def test_identify_matches_rejects_other_types(self):
         self.assertFalse(hc.identify_matches(b"\x07\x03"))    # EL15
-        self.assertFalse(hc.identify_matches(b"\x09"))         # 太短
+        self.assertFalse(hc.identify_matches(b"\x09"))         # too short
         self.assertFalse(hc.identify_matches(b""))
 
 
@@ -72,22 +72,22 @@ class TestRealStatusFrame(unittest.TestCase):
         self.assertEqual(len(self.frame.raw), 17)
 
     def test_field_decode(self):
-        """实测标定：payload[0:2] 才是当前温度，[3:5] 恒 200 只是诊断值。"""
+        """Measured calibration: payload[0:2] is the current temperature; [3:5] is a constant 200, only a diagnostic value."""
         s = self.status
-        self.assertEqual(s.current_temp, 0x002C)           # 44 = 真实温度
-        self.assertEqual(s.input_voltage_raw, 0x00C8)      # 200 -> 20.0V 输入电压
+        self.assertEqual(s.current_temp, 0x002C)           # 44 = real temperature
+        self.assertEqual(s.input_voltage_raw, 0x00C8)      # 200 -> 20.0V input voltage
         self.assertEqual(s.voltage_text, "20.0V")
-        self.assertEqual(s.supply_power_w, 0x41)           # 65 = 供电功率 W
-        self.assertEqual(s.output_state_raw, 0)     # 该帧 [5]=0x00 -> 待机
-        self.assertEqual(s.output_power_w, 2)              # [6] 原始值 2 W（设备残留）
-        # V 阶段：待机帧的功率一律归一化为 0（占比同理），原始值仍在 output_power_w
+        self.assertEqual(s.supply_power_w, 0x41)           # 65 = supply power W
+        self.assertEqual(s.output_state_raw, 0)     # this frame [5]=0x00 -> standby
+        self.assertEqual(s.output_power_w, 2)              # [6] raw value 2 W (device leftover)
+        # phase V: power in standby frames is always normalised to 0 (share too); the raw value stays in output_power_w
         self.assertEqual(s.effective_power_w, 0)
         self.assertAlmostEqual(s.power_percent, 0.0, places=2)
-        self.assertEqual(s.output_state_text, "待机")
+        self.assertEqual(s.output_state_text, "Standby")
         self.assertEqual(s.target_temp, 250)               # W1 & 0x3FF
-        self.assertEqual(s.channel_or_stage, 3)            # 挡位 T4
-        self.assertEqual(s.mode, 0)                        # 实测 0=待机
-        self.assertEqual(s.mode_name, "待机")
+        self.assertEqual(s.channel_or_stage, 3)            # channel T4
+        self.assertEqual(s.mode, 0)                        # measured: 0 = standby
+        self.assertEqual(s.mode_name, "Standby")
         self.assertEqual(s.slot_name, "T4")
         self.assertEqual(s.w2, 0x03A2)
         self.assertEqual(s.w2_text, "W2=0x03A2")
@@ -95,7 +95,7 @@ class TestRealStatusFrame(unittest.TestCase):
         self.assertEqual(s.unit, "℃")
 
     def test_voltage_never_used_as_temperature(self):
-        """[3:5] 是输入电压（×0.1V）；当温度用就会显示 200° —— 这正是早期用户报的 bug。"""
+        """[3:5] is the input voltage (x0.1V); used as a temperature it shows 200°, exactly the bug users reported early on."""
         s = self.status
         self.assertNotEqual(s.current_temp, s.input_voltage_raw)
         self.assertEqual(s.input_voltage_raw, 200)
@@ -103,7 +103,7 @@ class TestRealStatusFrame(unittest.TestCase):
         self.assertLess(s.current_temp, 100)
 
     def test_write_read_closed_loop_for_target(self):
-        """把「250 -> 30 -> 250」三步实验里的 W1 值都过一遍解码。"""
+        """Run every W1 value from the "250 -> 30 -> 250" three-step experiment through the decoder."""
         def payload_with_w1(w1: int) -> bytes:
             raw = bytearray(hx(REAL_STATUS_RX))
             raw[12] = w1 & 0xFF           # payload[7]
@@ -117,7 +117,7 @@ class TestRealStatusFrame(unittest.TestCase):
 
 
 class TestRealW2Regression(unittest.TestCase):
-    """F 阶段真机 bug：W2=0x29BF 被显示成「计时 38:63」。"""
+    """Phase F real-device bug: W2=0x29BF was shown as "timer 38:63"."""
 
     def setUp(self):
         self.frame = framing.parse_frame(hx(REAL_STATUS_RX_W2_29BF))
@@ -136,24 +136,24 @@ class TestRealW2Regression(unittest.TestCase):
         self.assertEqual(s.output_power_w, 6)
         self.assertEqual(s.target_temp, 60)
         self.assertEqual(s.mode, 2)
-        self.assertEqual(s.mode_name, "加热")
+        self.assertEqual(s.mode_name, "Heating")
         self.assertEqual(s.slot_name, "T1")
         self.assertEqual(s.w2, 0x29BF)
 
     def test_29bf_is_the_timer_off_sentinel(self):
-        """W2=0x29BF(10687) 是"计时未启用"哨兵：低位 SS=(0x29BF&0x3F)=63 >= 60 -> OFF。"""
+        """W2=0x29BF (10687) is the "timer not enabled" sentinel: low bits SS=(0x29BF&0x3F)=63 >= 60 -> OFF."""
         s = self.status
         self.assertEqual(s.w2, 0x29BF)
         self.assertEqual(s.timer_packed, 0x29BF)
-        self.assertEqual(s.w2_low6, 0x3F)          # 63 -> 触发 OFF 判定
+        self.assertEqual(s.w2_low6, 0x3F)          # 63 -> triggers the OFF check
         self.assertEqual(s.timer_text, "OFF")
         self.assertNotIn("38:63", s.summary())
-        self.assertIn("加热时间 OFF", s.summary())
+        self.assertIn("Heating time OFF", s.summary())
         self.assertEqual(s.w2_text, "W2=0x29BF")
 
 
 class TestRealGFrame(unittest.TestCase):
-    """G 阶段真机帧：换 140W/27.8V 电源后三个字段一次性确证。"""
+    """Phase G real-device frame: after switching to a 140W/27.8V supply, three fields confirmed at once."""
 
     def setUp(self):
         self.frame = framing.parse_frame(hx(REAL_STATUS_RX_G))
@@ -174,20 +174,20 @@ class TestRealGFrame(unittest.TestCase):
         self.assertEqual(s.target_temp, 66)
         self.assertEqual(s.slot_name, "T1")
         self.assertEqual(s.mode, 2)
-        self.assertEqual(s.mode_name, "加热")
+        self.assertEqual(s.mode_name, "Heating")
         self.assertEqual(s.w2, 0x29BF)
-        self.assertEqual(s.output_state_raw, 0x02)      # 加热模式运行中（保温时也是 0x02）
-        self.assertEqual(s.output_state_text, "加热模式运行中")
+        self.assertEqual(s.output_state_raw, 0x02)      # heating running (also 0x02 while holding temperature)
+        self.assertEqual(s.output_state_text, "Heating running")
 
     def test_summary_carries_supply_and_voltage(self):
         text = self.status.summary()
-        self.assertIn("供电 140W", text)
-        self.assertIn("输入 27.8V", text)
-        self.assertIn("11W（7.9%）", text)
+        self.assertIn("supply 140W", text)
+        self.assertIn("input 27.8V", text)
+        self.assertIn("11W (7.9%)", text)
 
 
 class TestSupplyPowerIndependence(unittest.TestCase):
-    """供电功率/输入电压变化不影响其它字段（旧电源 65W/20.0V 版本）。"""
+    """Changes in supply power / input voltage don't affect other fields (old 65W/20.0V supply version)."""
 
     def test_old_psu_variant(self):
         payload = hc.build_realtime_payload(
@@ -251,7 +251,7 @@ class TestRealParamPayloads(unittest.TestCase):
 class TestIdentificationFlowWithRealFrame(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.transport = FakeTransport()
-        # 用真机原始帧应答识别请求（设备头 FF FF）
+        # answer the identify request with the real device's raw frame (device header FF FF)
         self.transport.reply_queue[hc.CMD_IDENTIFY] = [hx(REAL_IDENTIFY_RX)]
         self.device = Hp20Device(self.transport, timeout=0.3, tick=0.005,
                                  write_gap=0.0, poll_interval=30.0)
@@ -269,11 +269,11 @@ class TestIdentificationFlowWithRealFrame(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(info.is_hp20)
         self.assertEqual(info.device_type, "HP20")
         self.assertEqual(info.dev_header, hc.DEV_HEADER)
-        self.assertTrue(any("设备头 0xFFFF" in line for line in self.logs))
+        self.assertTrue(any("device header 0xFFFF" in line for line in self.logs))
         self.assertTrue(self.device.identified)
 
     async def test_poll_not_blocked_by_ff_header(self):
-        """配对只比 cmd：应答设备头与请求不同也必须能配上。"""
+        """Pairing compares only cmd: a reply whose device header differs from the request must still pair."""
         await self.device.open(handshake_delay=0)
         await asyncio.sleep(0.1)
         self.assertTrue(await self.device.poll_once())

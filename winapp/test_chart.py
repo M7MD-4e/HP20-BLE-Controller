@@ -1,4 +1,4 @@
-"""图表几何 / 双轴数据准备 / 百分条 / 取点 —— 纯函数单测（不需要 tkinter）。"""
+"""Chart geometry / dual-axis data prep / percentage bar / point picking: pure-function unit tests (no tkinter needed)."""
 import time
 import unittest
 
@@ -7,7 +7,7 @@ import chart
 
 class TestLayout(unittest.TestCase):
     def test_single_plot_area(self):
-        """L 阶段改成单图双轴：只有一块绘图区，不再上下分栏。"""
+        """Phase L switched to one chart with two axes: a single plot area, no more top/bottom split."""
         lay = chart.layout(900, 400)
         self.assertEqual(lay.left, chart.PAD_L)
         self.assertEqual(lay.right, 900 - chart.PAD_R)
@@ -15,7 +15,7 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(lay.bottom, 400 - chart.PAD_B)
         self.assertEqual(lay.plot_w, lay.right - lay.left)
         self.assertEqual(lay.plot_h, lay.bottom - lay.top)
-        self.assertFalse(hasattr(lay, "temp_top"), "不应再有上下两栏")
+        self.assertFalse(hasattr(lay, "temp_top"), "there must be no top/bottom panes any more")
 
     def test_tiny_canvas_is_clamped(self):
         lay = chart.layout(10, 10)
@@ -24,7 +24,7 @@ class TestLayout(unittest.TestCase):
 
 
 class TestDualAxis(unittest.TestCase):
-    """验收项：数据准备函数返回 (温度序列, 功率序列, 双轴范围)。"""
+    """Acceptance item: the data prep function returns (temperature series, power series, dual-axis ranges)."""
 
     def samples(self):
         return [chart.Sample(ts=float(i), temp=30 + i, target=120, power=i * 5,
@@ -35,7 +35,7 @@ class TestDualAxis(unittest.TestCase):
         self.assertEqual(axis.temps, [30.0, 31.0, 32.0, 33.0, 34.0])
         self.assertEqual(axis.powers, [0.0, 5.0, 10.0, 15.0, 20.0])
         self.assertLessEqual(axis.temp_lo, 30.0)
-        self.assertGreaterEqual(axis.temp_hi, 120.0)      # 目标温度也要进范围
+        self.assertGreaterEqual(axis.temp_hi, 120.0)      # the target temperature must be in range too
         self.assertGreater(axis.temp_step, 0)
         self.assertGreaterEqual(axis.power_max, 20)
 
@@ -55,7 +55,7 @@ class TestAxes(unittest.TestCase):
         self.lay = chart.layout(900, 400)
 
     def test_both_series_share_one_plot_area(self):
-        """双轴共用同一块绘图区：y_temp 与 y_power 的端点必须对齐。"""
+        """Both axes share one plot area: the end points of y_temp and y_power must line up."""
         self.assertAlmostEqual(
             chart.y_temp(0, self.lay, 0, 100),
             chart.y_power(0, self.lay, 100))
@@ -122,7 +122,7 @@ class TestHitTest(unittest.TestCase):
 
 class TestPowerBar(unittest.TestCase):
     def test_percent_from_watts(self):
-        """验收项：44W / 45W ≈ 97%。"""
+        """Acceptance item: 44W / 45W ≈ 97%."""
         frac, _ = chart.power_bar(44 / 45 * 100)
         self.assertAlmostEqual(frac, 0.9777, places=3)
 
@@ -141,23 +141,23 @@ class TestPowerBar(unittest.TestCase):
 class TestReadout(unittest.TestCase):
     def test_rows_contain_every_measured_field(self):
         sample = chart.Sample(time.mktime((2024, 5, 1, 12, 30, 45, 1, 1, -1)),
-                              42, 250, 4, 0x03E6, 2, "20:29", "加热", "加热时间")
+                              42, 250, 4, 0x03E6, 2, "20:29", "Heating", "Heating time")
         rows = dict(chart.readout_rows(sample))
-        self.assertEqual(rows["时间"], "12:30:45")
-        self.assertEqual(rows["当前温度"], "42 ℃")       # 温度取 payload[0:2]
-        self.assertEqual(rows["目标温度"], "250 ℃")
-        self.assertEqual(rows["当前功率"], "4 W")         # 功率取 payload[6]
-        self.assertEqual(rows["模式"], "加热")
-        self.assertNotIn("W2 原始", rows, "原值不进悬浮框")
-        self.assertIn("加热时间", rows)
+        self.assertEqual(rows["Time"], "12:30:45")
+        self.assertEqual(rows["Current temp"], "42 ℃")       # temperature from payload[0:2]
+        self.assertEqual(rows["Target temp"], "250 ℃")
+        self.assertEqual(rows["Current power"], "4 W")         # power from payload[6]
+        self.assertEqual(rows["Mode"], "Heating")
+        self.assertNotIn("W2 raw", rows, "the raw value doesn't go into the tooltip")
+        self.assertIn("Heating time", rows)
 
     def test_timer_label_follows_mode(self):
-        sleep = chart.Sample(0, 40, 250, 5, 1229, 0, "19:13", "待机", "休眠倒计时")
-        self.assertEqual(dict(chart.readout_rows(sleep))["休眠倒计时"], "19:13")
+        sleep = chart.Sample(0, 40, 250, 5, 1229, 0, "19:13", "Standby", "Sleep countdown")
+        self.assertEqual(dict(chart.readout_rows(sleep))["Sleep countdown"], "19:13")
 
     def test_timer_placeholder_when_missing(self):
         rows = dict(chart.readout_rows(chart.Sample(0, 40, 250, 5, 0x29BF, 2)))
-        self.assertEqual(rows["计时"], "--")
+        self.assertEqual(rows["Timer"], "--")
 
 
 class TestViewport(unittest.TestCase):
