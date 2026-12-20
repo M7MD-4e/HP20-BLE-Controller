@@ -1,462 +1,476 @@
-# HP20 加热台 Windows 蓝牙上位机
+# Windows Bluetooth controller for the HP20 heating plate
 
-正点原子 HP20 加热台的 Windows 桌面上位机：Python 3.12 + [bleak](https://github.com/hbldh/bleak) + Tkinter。
-自带**进程内模拟设备**，无硬件即可跑通全流程；模拟设备的参数与应答形状都对齐真机实测。
+A Windows desktop controller for the ALIENTEK HP20 heating plate: Python 3.12 + [bleak](https://github.com/hbldh/bleak) + Tkinter.
+It has a built-in **in-process simulated device**, so the whole flow runs without hardware; the simulated device's parameters and reply shapes match measurements on the real device.
 
-依据：A1 逆向产物（`protocol/hp20_commands.json` + `docs/hp20_protocol.md`）
-+ **真机实测标定**（2026-10-17，HP20 / AA:BB:CC:DD:EE:FF）。**两者冲突时以实测为准**，
-文档值保留在常量/注释里可回溯。`test_commands.py` 逐字节比对 JSON，`test_real_frames.py` 固化真机抓包。
+Sources: the A1 reverse-engineering output (`protocol/hp20_commands.json` + `docs/hp20_protocol.md`)
++ **real-device calibration** (2026-10-17, HP20 / AA:BB:CC:DD:EE:FF). **Where the two conflict, the measurements win**;
+the documented values are kept in constants/comments for traceability. `test_commands.py` compares the JSON byte for byte, and `test_real_frames.py` pins down real-device captures.
 
-## 文件与职责
+## Interface language
 
-| 文件 | 职责 |
-|---|---|
-| `atk_hp20.py` | 主入口：命令行、Tkinter 界面、`--selftest`/`--smoke`/`--scan-only`/`--probe` |
-| `transport.py` | 传输抽象 + 真实 BLE(bleak) + `AsyncRunner`（asyncio 跑独立线程） |
-| `connection.py` | 连接/重连状态机：**三段式连接**（缓存地址→直连→扫描）、退避重试、断线自动重连、事件记录 |
-| `framing.py` | 组帧、LRC、**长度驱动**的流式解析（设备无关，不含机型常量） |
-| `hp20_commands.py` | 协议事实唯一来源：设备头/11 条命令/时序常量/状态位域解码 |
-| `hp20_device.py` | 设备层：识别、单命令在途、节流写、暂停式轮询、超时、开始/停止加热、参数补读 |
-| `chart.py` | 曲线几何与悬停取点（纯函数）：双图布局、刻度、坐标↔数据点换算 |
-| `sim_device.py` | 模拟设备：实测命令集 + 真机默认值 + 热模型 + 断链模拟 |
-| `logs.py` | 收发日志（环形+落盘）与温度/功率 CSV |
-| `test_framing` `test_commands` `test_device` `test_sim` `test_real_frames` `test_transport` `test_chart` `test_connection` `test_gui_startup` `test_probe` `test_ui_style` `test_ui_interval` `test_logs` | 标准库 `unittest`，共 256 项 |
-| `run_sim.bat` / `run_real.bat` | 双击启动（优先用捆绑 Python） |
-
-## 安装与运行
+The interface is **English by default**. All interface text lives in `i18n.py`, with an English and a Chinese entry for every string:
 
 ```powershell
-# 依赖：Python >= 3.10（验证 3.12.14）+ bleak（验证 3.0.2）；tkinter 为标准库
+python atk_hp20.py --lang zh        # Chinese interface (also applies to --help, --probe, --selftest output)
+$env:HP20_LANG = "zh"               # or set the default language through the environment
+```
+
+To add or change wording, edit `i18n.py` (`STRINGS[key] = {"en": ..., "zh": ...}`); `test_i18n.py` checks that every key has both languages with the same `{placeholders}` and that the English text has no Chinese.
+Protocol bytes and anything the device sends or expects are never translated.
+
+## Files and roles
+
+| File | Role |
+|---|---|
+| `atk_hp20.py` | main entry point: command line, Tkinter interface, `--selftest`/`--smoke`/`--scan-only`/`--probe` |
+| `i18n.py` | interface text in English and Chinese, `t(key)`, `set_lang()` |
+| `transport.py` | transport abstraction + real BLE (bleak) + `AsyncRunner` (asyncio in its own thread) |
+| `connection.py` | connect/reconnect state machine: **three-stage connect** (cached address → direct → scan), backoff retries, automatic reconnect after drops, event log |
+| `framing.py` | frame building, LRC, **length-driven** streaming parser (device-independent, no model constants) |
+| `hp20_commands.py` | single source of protocol facts: device header / 11 commands / timing constants / status bit-field decoding |
+| `hp20_device.py` | device layer: identification, one command in flight, throttled writes, pause-while-writing polling, timeouts, start/stop heating, parameter re-reads |
+| `chart.py` | chart geometry and hover point picking (pure functions): layout, ticks, coordinate ↔ data point conversion |
+| `sim_device.py` | simulated device: measured command set + real-device defaults + thermal model + disconnect simulation |
+| `logs.py` | frame log (ring buffer + file) and temperature/power CSV |
+| `test_*.py` | standard-library `unittest` |
+| `run_sim.bat` / `run_real.bat` | double-click to start (prefers the bundled Python) |
+
+## Install and run
+
+```powershell
+# Requirements: Python >= 3.10 (verified 3.12.14) + bleak (verified 3.0.2); tkinter is in the standard library
 & 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe' -m pip install bleak
 ```
 
 ```powershell
-python atk_hp20.py --sim            # 模拟设备，无硬件跑通全流程
-python atk_hp20.py --scan-only      # 只扫描（地址在首列，可直接喂 --address）
-python atk_hp20.py                  # 真实 BLE：扫描 → 选中 → 连接
-python atk_hp20.py --address AA:BB:CC:DD:EE:FF   # 已知地址直连（推荐，见连接排障）
-python atk_hp20.py --name HP20                   # 按广播名查找
-python atk_hp20.py --probe AA:BB:CC:DD:EE:FF   # 无 GUI 真机只读自检（绝不写；0/1/2）
-python atk_hp20.py --selftest       # 非 GUI 端到端自检（模拟设备），退出码 0 = 通过
-python atk_hp20.py --sim --smoke 5  # 起窗口跑 5 秒自动关闭并打印结论
+python atk_hp20.py --sim            # simulated device: the whole flow without hardware
+python atk_hp20.py --scan-only      # scan only (the address is in the first column, ready for --address)
+python atk_hp20.py                  # real BLE: scan → select → connect
+python atk_hp20.py --address AA:BB:CC:DD:EE:FF   # connect directly to a known address (recommended; see connection troubleshooting)
+python atk_hp20.py --name HP20                   # find by advertised name
+python atk_hp20.py --probe AA:BB:CC:DD:EE:FF   # read-only check of a real device without the GUI (never writes; 0/1/2)
+python atk_hp20.py --selftest       # non-GUI end-to-end self-test (simulated device), exit code 0 = pass
+python atk_hp20.py --sim --smoke 5  # open the window, run 5 seconds, close and print a verdict
+python atk_hp20.py --lang zh        # Chinese interface
 ```
 
-参数：`--timeout`（命令应答超时, 默认 **2.0s**）、`--connect-retries`（连接退避重试次数, 默认 4）、
-`--gap`（写间隔 0.015）、`--poll`（轮询 0.125）、`--retries`（命令超时重试, 默认 0）、
-`--dev-id`/`--family`（0x09/0x02）、`--csv`、`--log`。
+Options: `--timeout` (command reply timeout, default **2.0s**), `--connect-retries` (connect backoff retries, default 4),
+`--gap` (write gap 0.015), `--poll` (poll 0.125), `--retries` (retries after a command timeout, default 0),
+`--dev-id`/`--family` (0x09/0x02), `--csv`, `--log`, `--lang` (en/zh).
 
-## 诊断详情面板（只读）
+## Diagnostics panel (read-only)
 
-「设备 → 诊断详情」是给报障/复现用的只读快照，**发送与接收各占一段、互不覆盖**（各自的最后一帧 +
-   各自的时间戳 `TX→设备` / `RX←设备`；某段还没数据时显示占位文案）：
+"Device → Diagnostics" is a read-only snapshot for bug reports/reproduction; **sent and received frames each get their own section and never overwrite each other** (each keeps its last frame +
+its own timestamp `TX→device` / `RX←device`; a section with no data yet shows a placeholder):
 
-1. **字节带**：索引行 + 字节行，**每行 32 字节**（HP20 实际帧最长 26 字节，一律单行；超过 32 才折行），
-   等宽列对齐（中文按 2 格算宽度）；不按窗口宽度动态计算 —— 复制出来的文本要能逐字比对；
-2. **字段解析表**：`偏移 | 长度 | 字段 | 类型 | 原始字节 | 解码`，一个字段一行，
-   天然支持跨字节字段。按命令选 schema：帧头 `SOF/设备头/cmd/len`、尾部 `LRC`（`ok` 或
-   `错（应为 0x??）`）；`0x00` 型号、`0x03` 设温（index+温度）、`0x04` 四预设、`0x05` 挡位、
-   `0x06/0x07` 回流 8 字段、`0x08/0x09` 蓝牙名、`0x0A` 状态（温度/供电/输入电压/输出状态/
-   输出功率/W1 目标挡位模式/W2 64 进制计时）、`0x0B/0x0C` 维修 8 字段；**未知命令只给字节带 +
-   「未知命令 0x??」，不硬解 payload**；
-3. **计数**：TX/RX、超时、重试、忙拒、空应答、丢帧、重连（成功/尝试）。
+1. **Byte strip**: an index row + a byte row, **32 bytes per row** (the longest real HP20 frame is 26 bytes, so always one row; it only wraps beyond 32),
+   with monospace column alignment (CJK characters count as 2 cells); it is not computed from the window width, so the copied text can be compared character by character;
+2. **Field decode table**: `Offset | Length | Field | Type | Raw bytes | Decoded`, one field per row,
+   naturally supporting multi-byte fields. The schema is chosen by command: header `SOF/device header/cmd/len`, trailer `LRC` (`ok` or
+   `Wrong (expected 0x??)`); `0x00` model, `0x03` set temperature (index + temperature), `0x04` four presets, `0x05` channel,
+   `0x06/0x07` the 8 reflow fields, `0x08/0x09` Bluetooth name, `0x0A` status (temperature/supply/input voltage/output state/
+   output power/W1 target-channel-mode/W2 base-64 timer), `0x0B/0x0C` the 8 repair fields; **unknown commands only get the byte strip +
+   "Unknown command 0x??"; the payload is never force-decoded**;
+3. **Counters**: TX/RX, timeouts, retries, busy rejects, empty acks, dropped frames, reconnects (ok/attempts).
 
-**第三段：钉住选中的帧**（T 阶段）——在「原始帧控制台」里单击一条帧行（单击即选中整行，
-或拖选同一行）后点 **`解析选中帧`**（双击该行等价），面板最上面会多出一段
-`选中的帧（来自原始帧控制台  方向  时间）`，同样走 `framediag`（字节带 + 字段表）；
-这一**只由用户操作改变**：轮询刷新、`自动刷新`、`清空`（清最近收发）都不动它，
-只有 `清除选择` 会把它整段去掉（不留空标题）；`复制全部` 在它存在时会一起复制。
-若日志行不是完整帧（SYS 说明行、被折开的续行）→ `解析选中帧` 置灰并提示「请选择一条完整帧」；
-记录本身不足 6 字节时该段显示「该记录不是完整帧」而不是崩。
+**Third section: pin a selected frame** (phase T): in the "Raw frame console", click a frame line (one click selects the whole line,
+or drag-select within one line), then click **`Decode selected frame`** (double-clicking the line does the same); an extra section
+`Selected frame (from the raw frame console  direction  time)` appears at the top of the panel, also rendered by `framediag` (byte strip + field table);
+it **only changes through user action**: polling refreshes, `Auto refresh` and `Clear` (which clears the latest TX/RX) don't touch it;
+only `Clear selection` removes the whole section (leaving no empty title); `Copy all` includes it when present.
+If the log line is not a complete frame (a SYS comment line, a wrapped continuation line) → `Decode selected frame` is greyed out with the hint "Select one complete frame";
+if the record itself is shorter than 6 bytes the section shows "This record is not a complete frame" instead of crashing.
 
-刷新策略：最多 **2 次/秒**重写（状态帧 125 ms 一帧，逐帧重写会跳滚动位置）；重写前后保存并
-恢复 `yview`；面板不在当前页时不重写、切回来补刷；`自动刷新` 关掉后只能点「刷新一次」。
-`复制全部` 复制本文（发送段 + 接收段 + 计数），`清空` 清掉两段的最后一帧。
+Refresh policy: rewritten at most **2 times/second** (status frames arrive every 125 ms, and rewriting every frame makes the scroll position jump); `yview` is saved before and
+restored after a rewrite; while the panel isn't the current tab it isn't rewritten and catches up when you switch back; with `Auto refresh` off only "Refresh once" updates it.
+`Copy all` copies the text (sent section + received section + counters); `Clear` clears the last frame of both sections.
 
-> R 阶段的两处删除：用户反馈「原始收发（最近 50 条）」与「原始帧控制台」重复、且是滚动乱跳的主因，
-> 已删除；面板开头那行 `W2 = 0x… 低6位 … 次7位 …` 也按用户要求删除（原值改由字段解析表承载）。
-> S 阶段两处修正：只跟「最近一帧」会让 TX/RX 交替占位、面板来回闪 → 改成发送/接收**各留一帧**；
-> 字节带从 16 字节/行改成 **32 字节/行**（17 字节的 RX 帧不再留半行）。
+> Two removals in phase R: the user reported that "Raw TX/RX (latest 50)" duplicated the "Raw frame console" and was the main cause of the jumping scroll,
+> so it was removed; the leading line `W2 = 0x… low 6 bits … next 7 bits …` was also removed at the user's request (the raw value now lives in the field decode table).
+> Two fixes in phase S: following only "the latest frame" made TX/RX take turns and the panel flicker → now sent and received **each keep one frame**;
+> the byte strip went from 16 bytes/row to **32 bytes/row** (a 17-byte RX frame no longer leaves half a row).
 
-## 「不加热」归一化与主界面显示（V 阶段）
+## "Not heating" normalisation and the main screen (phase V)
 
-实测设备停在待机/设置界面时仍会把 `payload[5]` 报成 `0x02`，功率与目标字段也可能是残留值。
-因此统一判据（`hp20_commands.is_heating`）：
+Measured: when the device sits in the standby/settings screen it still reports `payload[5]` as `0x02`, and the power and target fields may hold leftover values.
+So there is one rule (`hp20_commands.is_heating`):
 
 ```
-不加热  <=>  mode ∈ {0 待机, 3 设置, 8 主页}  或  payload[5] == 0x00
-加热中  <=>  其它（mode 1 回流 / 2 加热 / 4 维修 且 [5] == 0x02）
+not heating  <=>  mode ∈ {0 standby, 3 settings, 8 home}  or  payload[5] == 0x00
+heating      <=>  otherwise (mode 1 reflow / 2 heating / 4 repair and [5] == 0x02)
 ```
 
-- **输出状态**：不加热显示「待机」；加热中按 mode 显示「加热模式运行中 / 回流焊运行中 / 维修模式运行中」。
-  原始 `payload[5]` 不变，诊断面板仍显示 `[5]=0x02` 原值；
-- **功率**：不加热一律按 0 处理（`effective_power`）—— 大字的当前功率、功率占比进度条、折线图功率曲线、
-  悬浮框、CSV 的 `输出功率(W)`/`功率占比(%)` 全部走同一口径；加热中才用 `[6]` 原值；
-- **目标温度曲线**：不加热时不画，也不计入 Y 轴量程（只画实测温度）；设备残留的目标值仍显示在「目标温度」大字里；
-- **开始加热**：命令下发成功但当前不加热时，状态栏用**橙色警告**提示
-  「已下发到设备（注意：设备当前在待机/设置界面，可能不会开始加热；请先切到加热界面）」，
-  不再一律报「成功」；按钮不禁用（mode 是设备上报的，禁用会在异常态把用户卡死）。
+- **Output state**: shows "Standby" when not heating; while heating it shows "Heating running / Reflow running / Repair running" by mode.
+  The raw `payload[5]` is unchanged, and the diagnostics panel still shows the raw `[5]=0x02`;
+- **Power**: always treated as 0 when not heating (`effective_power`); the large current-power digits, the power share bar, the chart's power line,
+  the tooltip and the CSV's `Output power (W)`/`Power share (%)` all use the same rule; only while heating is the raw `[6]` used;
+- **Target temperature curve**: not drawn when not heating, and not counted in the Y-axis range (only the measured temperature is drawn); the device's leftover target still shows in the large "Target temperature" digits;
+- **Start heating**: if the command was sent successfully but the device isn't heating, the status bar shows an **orange warning**
+  "Sent to the device (note: the device is in the standby/settings screen and may not start heating; switch it to the heating screen first)"
+  instead of always "OK"; the button isn't disabled (the mode comes from the device, and disabling it could lock the user out in an odd state).
 
-### 时间轴与导出
+### Time axis and export
 
-- 折线图 **X 轴改为真实时间**（`chart.time_ticks`/`x_time`/`hit_time`）：跨度 < 60 s 显示 `MM:SS`，
-  ≥ 60 s 显示 `HH:MM:SS`，4~6 个刻度；样本不足 2 个或同一时刻显示 `--:--`；
-  悬浮框/十字准线按**时间最近**取样（不再按样本序号，轮询间隔变了也不会画歪）；
-- 监控页新增 **「保存图表」**：弹保存对话框（默认 `hp20_chart_YYYYmmdd_HHMMSS.png`），
-  用 Pillow **离屏重绘**（2 倍尺寸、200 DPI、含坐标轴/图例/标题：设备名 + 时间范围），不截屏；
-  Pillow 不可用时自动改存 SVG 并提示；无数据时只给提示、不写空图。
+- The chart's **X axis is now real time** (`chart.time_ticks`/`x_time`/`hit_time`): spans < 60 s show `MM:SS`,
+  ≥ 60 s show `HH:MM:SS`, with 4~6 ticks; fewer than 2 samples or all at one instant show `--:--`;
+  the tooltip/crosshair pick the sample **nearest in time** (no longer by sample index, so a changed poll interval doesn't skew it);
+- The monitor tab has **"Save chart"**: a save dialog (default `hp20_chart_YYYYmmdd_HHMMSS.png`),
+  **redrawn off-screen** with Pillow (2× size, 200 DPI, with axes/legend/title: device name + time range), not a screenshot;
+  without Pillow it saves SVG instead and says so; with no data it only shows a hint and writes no empty image.
 
-### 重置默认参数（回流焊 / 维修）
+### Reset to defaults (reflow / repair)
 
-两页各有一个「重置默认参数」按钮（带确认对话框），按手册出厂值写回并**读回比对**：
+Each of the two tabs has a "Reset to defaults" button (with a confirmation dialog) that writes back the manual's factory values and **reads them back to compare**:
 
-| 页 | 8 个字段（cmd 0x06 / 0x0B） |
+| Tab | 8 fields (cmd 0x06 / 0x0B) |
 |---|---|
-| 回流焊 | 预热 150℃/120s，恒温 180℃/90s，回流 260℃/60s，冷却 80℃/300s |
-| 维修 | 除胶 100℃/120s，分层 80℃/120s，贴合 80℃/120s，植球 260℃/120s |
+| Reflow | preheat 150℃/120s, soak 180℃/90s, reflow 260℃/60s, cooling 80℃/300s |
+| Repair | Debond 100℃/120s, Delam 80℃/120s, LAM 80℃/120s, Reballing 260℃/120s |
 
-常量在 `hp20_commands.REFLOW_DEFAULTS` / `REPAIR_DEFAULTS`（单一来源），下发前照样走
-`validate_fields`；结论三态：`已重置并读回确认` / `读回不一致，请检查（写入 X，读回 Y）` / `读回失败`。
+The constants are `hp20_commands.REFLOW_DEFAULTS` / `REPAIR_DEFAULTS` (single source) and still go through
+`validate_fields` before sending; the verdict has three outcomes: `reset and confirmed by read-back` / `read-back doesn't match, please check (wrote X, read Y)` / `reading it back failed`.
 
-## 界面信息分层（O 阶段整理）
+## Layering of information on screen (phase O)
 
-主界面只放**用户会看、看得懂**的数值：温度、目标、模式、供电/输入/输出功率、计时、功率占比。
-所有字段偏移、位运算、协议解释、内部原值都收进**「设备 → 诊断详情」**：
+The main screen only shows values **users look at and understand**: temperature, target, mode, supply/input/output power, timer, power share.
+All field offsets, bit operations, protocol explanations and internal raw values live in **"Device → Diagnostics"**:
 
-| 曾经出现在主界面 | 现在 |
+| Once on the main screen | Now |
 |---|---|
-| `当前温度 payload[0:2]` / `目标温度 W1&0x3FF` | **当前温度** / **目标温度** |
-| `模式 · 挡位` | **模式** |
-| `风扇 不可读（固件不上报）` | 删掉（结论保留在诊断详情与本 README） |
-| `W2=0x051B` 原值 | 移到「设备 → 诊断详情」的字段解析表（`W2 计时（64 进制 MM:SS）` 一行，含原始 hex 与 `0x…=十进制`） |
-| 长说明「计时 = W2 的 64 进制打包…」/「风扇：面板 1~5 档不上报…」 | 移到「设备 → 诊断详情」 |
-| `温度(0:2) 50℃ / 目标 50℃ / 输出 11W / 样本 400` | `样本 400 · 供电 140W · 输入 27.8V · 输出 11W` |
-| CSV 下拉 `简洁 CSV（对齐手机 APP）` | **简洁**（说明移到旁边一小行灰字） |
+| `Current temperature payload[0:2]` / `Target temperature W1&0x3FF` | **Current temperature** / **Target temperature** |
+| `Mode · channel` | **Mode** |
+| `Fan unreadable (not reported by firmware)` | removed (the conclusion stays in Diagnostics and this README) |
+| raw `W2=0x051B` | moved to the field decode table in "Device → Diagnostics" (the `W2 timer (base-64 MM:SS)` row, with the raw hex and `0x…=decimal`) |
+| long notes "timer = W2 packed in base 64…" / "fan: panel levels 1~5 are not reported…" | moved to "Device → Diagnostics" |
+| `Temp (0:2) 50℃ / target 50℃ / output 11W / samples 400` | `Samples 400 · supply 140W · input 27.8V · output 11W` |
+| CSV drop-down `Compact CSV (matches the phone APP)` | **Compact** (the explanation moved to a small grey line beside it) |
 
-CSV 的**开始/停止 + 格式选择**放在实时监控页图表下方；底部状态栏只留一行摘要
-（`CSV: 未记录` / `CSV: 记录中 → 文件名`）以及 `轮询 0.125s · 写间隔 0.015s`。
+CSV **start/stop + format selection** sit under the chart on the live monitor tab; the status bar at the bottom keeps only a one-line summary
+(`CSV: not recording` / `CSV: recording → file name`) and `Poll 0.125s · write gap 0.015s`.
 
-**轮询/写间隔输入框**（O 阶段 bug）：之前只有 ▲▼ 生效，手输（含 Enter）不生效。
-现在 `<Return>` 与 `<FocusOut>` 都会提交，走纯函数 `parse_interval(text, lo, hi)` 校验
-（轮询 0.05~5.0 s、写间隔 0~1.0 s），非法值**回退显示当前生效值**并提示，生效后同步刷新底部状态栏。
+**Poll/write-gap entry boxes** (phase O bug): previously only ▲▼ worked; typed values (including Enter) had no effect.
+Now both `<Return>` and `<FocusOut>` submit, validated by the pure function `parse_interval(text, lo, hi)`
+(poll 0.05~5.0 s, write gap 0~1.0 s); an invalid value **reverts to the value in effect** with a hint, and once applied the status bar updates too.
 
-## 参数补读（`auto_refresh_params`，默认关闭）
+## Parameter re-reads (`auto_refresh_params`, off by default)
 
-旧实现照抄官方 APP 的「W2 变化 → 补读 0x04 + 0x0C」。但 **W2 在计时状态下每秒都变**，
-于是每秒补读两条参数并弹一次「维修参数已读回」，界面直接卡顿。
+The old implementation copied the official APP's "W2 changed → re-read 0x04 + 0x0C". But **W2 changes every second while the timer runs**,
+so it re-read two parameter sets every second and popped "Repair parameters read back" each time, making the interface stutter.
 
-现在：
-- `auto_refresh_params` **默认 False**：用户没点读取，程序绝不自动发 0x04/0x0C；
-- 如需该能力，触发条件收紧为 **mode 变化**（不是 W2），且内部读取标记 `silent`——
-  只更新控件，不写用户可见提示；
-- 有用例守着：连续变化的 W2（0x0087→0x0083）在任何配置下都不产生 0x04/0x0C。
+Now:
+- `auto_refresh_params` **defaults to False**: unless the user clicks read, the program never sends 0x04/0x0C on its own;
+- if the ability is wanted, the trigger is narrowed to **a mode change** (not W2), and the internal read is marked `silent`,
+  updating the widgets without any user-visible hint;
+- a test guards it: a continuously changing W2 (0x0087→0x0083) produces no 0x04/0x0C under any configuration.
 
-## 「开始加热」的正确顺序（H 阶段真机 bug 修复）
+## The right order for "Start heating" (phase H real-device bug fix)
 
-**`0x05 [挡位]` 会把目标温度改写成该挡位的预设值**。所以顺序必须是：
+**`0x05 [channel]` rewrites the target temperature to that channel's preset.** So the order must be:
 
 ```text
-AF 09 02 05 01 00 40   (0x05 [0] 选 T1 -> 目标自动变成 T1 预设，例如 66℃)
-AF 09 02 03 03 04 46 00 F6   (只有需要自定义目标时才追加 0x03 index=4 70℃，覆盖预设)
+AF 09 02 05 01 00 40   (0x05 [0] selects T1 -> the target automatically becomes the T1 preset, e.g. 66℃)
+AF 09 02 03 03 04 46 00 F6   (0x03 index=4 70℃ is added only when a custom target is needed, overriding the preset)
 ```
 
-- `start_heating(channel, target_c=None)`：先发 0x05；`target_c` 非空且**不等于该挡位预设**时才补 0x03；
-- 若先发 0x03 再发 0x05，用户输入的目标会被预设**覆盖吞掉**（旧实现的 bug）；
-- 界面：选中挡位即回显该挡位预设（如「T1 预设 66℃」），勾选「自定义目标」才用输入框的值覆盖。
+- `start_heating(channel, target_c=None)`: sends 0x05 first; adds 0x03 only when `target_c` is set and **differs from that channel's preset**;
+- sending 0x03 first and then 0x05 lets the preset **overwrite and swallow** the user's target (the old implementation's bug);
+- interface: selecting a channel echoes its preset (e.g. "T1 preset 66℃"); only with "Custom target" ticked does the entry's value override it.
 
-## 「停止加热」怎么实现（U1 已由真机实测解决）
+## How "Stop heating" works (U1, resolved by real-device measurement)
 
-协议里**没有**独立 stop 命令。实测有两条等价路径，界面默认走第一条：
+The protocol has **no** separate stop command. Measurements found two equivalent paths; the interface uses the first by default:
 
-**① 默认（推荐）：选 T4 停止通道** —— 官方 APP 只有 T1/T2/T3 三个挡位，T4 是隐藏的第 4 挡、
-预设固定 0℃；选它后目标温度变 0℃、停止加热，**设备面板会显示 T3**。
+**① Default (recommended): select the T4 stop channel**: the official APP only has three channels, T1/T2/T3; T4 is a hidden fourth channel
+with its preset fixed at 0℃; selecting it sets the target to 0℃ and stops heating, and **the device panel shows T3**.
 
 ```text
 AF 09 02 05 01 03 3D      (cmd 0x05, channel=3 / T4)
 ```
 
-**② 备用：把 T5 目标温度设成低于当前温度（用 0℃）** ——
+**② Fallback: set the T5 target below the current temperature (0℃)**:
 
 ```text
 AF 09 02 03 03 04 00 00 3C   (cmd 0x03, index=4/T5, temp=0)
-   -> 功率立刻 6 → 0，温度 60 → 59 → 58 开始下降
+   -> power drops 6 → 0 at once, temperature starts falling 60 → 59 → 58
 ```
 
-所以界面：
-- **开始加热** = 先发 0x03 设 T5 目标温度，再发 0x05 [挡位]（挡位是界面选择的 T1/T2/T3），
-  两次事务各自遵守 15 ms 写间隔与单命令在途；
-- **停止加热** = 默认发 0x05 [3] 选 T4，并记日志；停止后状态里的**挡位字段 = 3（T4）**、目标 0、功率 0
-  （设备物理面板显示 T3）；**恢复加热要再发 0x05 [0] 重新选挡**；备用路径 0x03 index=4 置 0℃ 保留；
-- 两条都是**实测得出的等价做法，不是协议里的独立命令**，也不等于切换设备运行模式；
-  **设备物理面板按钮仍是最终保障**。
+So in the interface:
+- **Start heating** = send 0x05 [channel] (the channel is the T1/T2/T3 picked in the interface), then 0x03 to override the target only when a custom target is ticked;
+  each transaction respects the 15 ms write gap and one command in flight;
+- **Stop heating** = by default send 0x05 [3] to select T4, and log it; after stopping, the status shows **channel field = 3 (T4)**, target 0, power 0
+  (the device's physical panel shows T3); **to resume heating send 0x05 [0] to select a channel again**; the fallback path 0x03 index=4 set to 0℃ is kept;
+- both are **equivalent methods found by measurement, not separate commands in the protocol**, and neither switches the device's operating mode;
+  **the buttons on the device's physical panel remain the final safeguard**.
 
-## 真机实测修正（与 APK 文档不同）
+## Real-device corrections (differences from the APK docs)
 
-1. **GATT 不同**：真机 service `fff0`，`fff1`[notify, write-without-response] 收发同用，
-   `fff2`[notify, read]，`fff3`[write-without-response]。APK 的 `ff01/ff02/ffff` 真机不存在。
-   → 不按 UUID 写死：遍历全部特征，RX 取第一个带 notify/indicate 的，TX 取第一个带 write 的
-   （优先 write-without-response）；缺失时打印**完整特征表**并明确报错。
-2. **识别应答的设备头是 `FF FF`**：`AF 09 02 00 00 46` → `DF FF FF 00 02 09 02 16`。
-   型号只看 **payload 前两字节 == 09 02**；帧头既不参与型号判定，也不参与请求-应答配对（只比 **cmd**）。
-3. **写命令应答带 1 字节 payload**（如 `DF 09 02 03 01 00 12`）：判据 = 同 cmd + payload 非空。
-4. **payload[0:2] 才是当前温度**（文档写 [3:5]）；[3:5] 恒 200，是诊断值不是温度。
-5. **mode 实测 0=待机 / 2=加热模式**（文档「0/1=加热、2=回流」不成立）；mode=2 时功率可以是 0
-   （保温/不加热），所以文案不写「加热中」。`(W1>>10)&3` 是挡位 T1..T4。
-6. **命令应答超时提到 2000 ms**：真机部分应答延迟 0.7~1.5s，1000 ms 会误判超时。
-7. **扫描扫不到 ≠ 设备离线**：见的设备不在广播里也能连上（系统缓存地址 / 直连），故连接改三段式（下节）。
-8. 设备纯轮询、无主动推送。
+1. **Different GATT**: the real device's service is `fff0`, with `fff1` [notify, write-without-response] used for both directions,
+   `fff2` [notify, read], `fff3` [write-without-response]. The APK's `ff01/ff02/ffff` don't exist on the real device.
+   → UUIDs are not hard-coded: all characteristics are walked; RX takes the first with notify/indicate, TX the first with write
+   (preferring write-without-response); if one is missing the **full characteristic table** is printed with a clear error.
+2. **The identify reply's device header is `FF FF`**: `AF 09 02 00 00 46` → `DF FF FF 00 02 09 02 16`.
+   The model is judged only by **payload bytes 0-1 == 09 02**; the frame header plays no part in model detection or in request/reply pairing (only **cmd** is compared).
+3. **Write-command replies carry a 1-byte payload** (e.g. `DF 09 02 03 01 00 12`): success = same cmd + non-empty payload.
+4. **payload[0:2] is the current temperature** (the docs said [3:5]); [3:5] is a constant 200, a diagnostic value, not a temperature.
+5. **mode measured 0=standby / 2=heating mode** (the docs' "0/1=heating, 2=reflow" doesn't hold); with mode=2 the power can be 0
+   (holding/not heating), so the text doesn't say "heating".
+   `(W1>>10)&3` is the channel T1..T4.
+6. **Command reply timeout raised to 2000 ms**: some real-device replies take 0.7~1.5s, so 1000 ms gives false timeouts.
+7. **Not found by scan ≠ device offline**: a device that isn't advertising can still be connected (system-cached address / direct), so connecting became three-stage (next section).
+8. The device is purely polled; it never pushes on its own.
 
-## 实时状态字段（实测语义）
+## Live status fields (measured meanings)
 
-payload 11 字节（整帧 17 字节）：
+11-byte payload (17-byte frame):
 
-| 偏移 | 类型 | 含义 |
+| Offset | Type | Meaning |
 |---|---|---|
-| [0:2] | i16le | **当前温度**（实测唯一真实温度） |
-| [2] | u8 | **供电功率 W**（换电源前 65 → 140W 电源后 140；手机顶栏「65W」即此字段；加热实测 125W / 135W，与 140W 电源相符） |
-| [3:5] | i16le | **输入电压 ×0.1V**：200 → 20.0V、278 → 27.8V；带载时 27.9V → 27.1V（≈4.6A @125W；**不是温度**） |
-| [5] | u8 | **输出状态**：0x00 待机 / 0x02 加热模式运行中（保温、功率 0W 时也是 0x02 → 表示「模式在跑」而不是「正在出功率」；其余显示「未知(0xXX)」，原值字段 `output_state_raw`） |
-| [6] | u8 | **当前输出功率 W**（实测 0 / 6 / 11 / 56 / 58）；% = `[6] / [2] × 100`（手机「9%」= 6/65 验证一致） |
-| [7:9] | u16le | W1：目标温度 `&0x3FF` / 挡位 `(>>10)&3`（T1..T4，**停止后为 3**）/ 模式 `(>>12)&7`（0 待机, 2 加热模式 —— **全程恒为 2，功率 0 时也是 2**） |
-| [9:11] | u16le | W2 = **64 进制打包的 MM:SS**：MM=(W2>>6)&0x7F、SS=W2&0x3F，每真实秒 -1；**SS>=60 表示计时未开启 → OFF**（0x29BF 的 SS=63 即如此）。决定性锚点：设置 25 min → W2=**1600**=25×64 → `25:00`；20 min → **1280**=20×64 → `20:00`；1229 → `19:13`、1832 → `28:40`。标签随模式：回流焊/加热/维修→「加热时间」，待机/设置/主页→「休眠倒计时」。设备本地设置，**协议没有读写命令** |
+| [0:2] | i16le | **current temperature** (the only real temperature, measured) |
+| [2] | u8 | **supply power W** (65 before the supply swap → 140 with the 140W supply; the phone's "65W" top bar is this field; measured 125W / 135W while heating, consistent with the 140W supply) |
+| [3:5] | i16le | **input voltage ×0.1V**: 200 → 20.0V, 278 → 27.8V; under load 27.9V → 27.1V (≈4.6A @125W; **not a temperature**) |
+| [5] | u8 | **output state**: 0x00 standby / 0x02 heating mode running (also 0x02 when holding at 0W → it means "the mode is running", not "outputting power"; other values show "Unknown (0xXX)", raw field `output_state_raw`) |
+| [6] | u8 | **current output power W** (measured 0 / 6 / 11 / 56 / 58); % = `[6] / [2] × 100` (the phone's "9%" = 6/65 agrees) |
+| [7:9] | u16le | W1: target temperature `&0x3FF` / channel `(>>10)&3` (T1..T4, **3 after stopping**) / mode `(>>12)&7` (0 standby, 2 heating mode; **always 2 throughout, even at power 0**) |
+| [9:11] | u16le | W2 = **MM:SS packed in base 64**: MM=(W2>>6)&0x7F, SS=W2&0x3F, -1 per real second; **SS>=60 means the timer is off → OFF** (as with 0x29BF's SS=63). Decisive anchors: set 25 min → W2=**1600**=25×64 → `25:00`; 20 min → **1280**=20×64 → `20:00`; 1229 → `19:13`, 1832 → `28:40`. The label follows the mode: reflow/heating/repair → "Heating time", standby/settings/home → "Sleep countdown". It is a local device setting; **the protocol has no read/write command for it** |
 
-**模式枚举**（以用户手册为准）：
+**Mode values** (per the user manual):
 
-| mode | 含义 | 挡位/阶段字段 (W1>>10)&3 |
+| mode | Meaning | Channel/stage field (W1>>10)&3 |
 |---|---|---|
-| 0 | 待机 | 上次挡位（显示字段值） |
-| 1 | **回流焊** | 阶段 PH 预热 / SK 恒温 / RF 回流 / CL 冷却 |
-| 2 | **加热** | 通道 T1..T4（T4 是隐藏的停止通道） |
-| 3 | 设置 | 未知（显示字段值） |
-| 4 | 维修 | **除胶(Debond) / 分层(Delam) / 贴合(LAM) / 植球(Reballing)**（用户真机在面板上确认，U4 结案） |
-| 8 | 主页 | 显示字段值 |
+| 0 | Standby | last channel (shows the field value) |
+| 1 | **Reflow** | stage PH preheat / SK soak / RF reflow / CL cooling |
+| 2 | **Heating** | channel T1..T4 (T4 is the hidden stop channel) |
+| 3 | Settings | unknown (shows the field value) |
+| 4 | Repair | **Debond / Delam / LAM / Reballing** (confirmed by the user on the real device's panel; U4 closed) |
+| 8 | Home | shows the field value |
 
-> ⚠ 官方 APP 的 `stateStr` **把 1 和 2 的字符串表写反了**（cf==1 返回 T1..T4、cf==2 返回 PH/SK/RF/CL）。
-> 本实现按手册（1=回流焊、2=加热），并有测试专门断言「mode=1 的 slot 必须是 PH/SK/RF/CL，不能是 T1」。
+> ⚠ The official APP's `stateStr` **has the string tables for 1 and 2 swapped** (cf==1 returns T1..T4, cf==2 returns PH/SK/RF/CL).
+> This implementation follows the manual (1=reflow, 2=heating), with a test that specifically asserts "the slot for mode=1 must be PH/SK/RF/CL, never T1".
 
-真机帧样例（`test_real_frames.py` 固化）：
+Real-device frame samples (pinned down in `test_real_frames.py`):
 
 ```text
-识别   TX AF 09 02 00 00 46            -> RX DF FF FF 00 02 09 02 16
-写 ACK TX AF 09 02 03 03 04 1E 00 1E   -> RX DF 09 02 03 01 00 12
-状态   RX DF 09 02 0A 0B 23 00 41 C8 00 00 02 FA 0C B2 04 17
-        = 当前温度 35℃ / 额定 65 / 诊断 200 / 功率 2 / 目标 250℃ / 挡位 T4 / 待机 / W2=0x04B2
+identify  TX AF 09 02 00 00 46            -> RX DF FF FF 00 02 09 02 16
+write ACK TX AF 09 02 03 03 04 1E 00 1E   -> RX DF 09 02 03 01 00 12
+status    RX DF 09 02 0A 0B 23 00 41 C8 00 00 02 FA 0C B2 04 17
+          = current temperature 35℃ / rated 65 / diagnostic 200 / power 2 / target 250℃ / channel T4 / standby / W2=0x04B2
 ```
 
-**时序**：轮询 125 ms、命令超时 2000 ms、等待粒度 10 ms、写间隔 15 ms、**单命令在途**、
-写前暂停轮询、连接后 1 s 再握手。连接/重连退避：**1 / 2 / 4 / 8 s，最多重试 4 次**。
+**Timing**: poll 125 ms, command timeout 2000 ms, wait granularity 10 ms, write gap 15 ms, **one command in flight**,
+polling paused before writes, handshake 1 s after connecting. Connect/reconnect backoff: **1 / 2 / 4 / 8 s, at most 4 retries**.
 
-## 连接链路：三段式（真机实测要求）
+## Connect chain: three stages (required by real-device measurements)
 
-「扫描扫不到」不代表连不上，因此每次连接/重连按顺序尝试三段，**每段独立超时**，
-三段都失败才进入退避：
+"Not found by scan" doesn't mean it can't be connected, so every connect/reconnect tries three stages in order, **each with its own timeout**;
+only when all three fail does it back off:
 
-1. **① 按已知地址查**：`BleakScanner.find_device_by_address(addr, timeout=6)`（走系统缓存）→ 连接；
-2. **② 直接连接**：`BleakClient(address)`，超时 15s → 连接（不需要广播/缓存）；
-3. **③ 重新扫描**：6s，按名/按地址匹配后再连。
+1. **① Look up by known address**: `BleakScanner.find_device_by_address(addr, timeout=6)` (uses the system cache) → connect;
+2. **② Direct connect**: `BleakClient(address)`, 15s timeout → connect (needs no advertising/cache);
+3. **③ Rescan**: 6s, match by name/address, then connect.
 
-真机实测：①常常空等满 10s 仍失败、②约 18s 才成功，所以默认值收成 **6 / 15 / 6**；
-每段切换都会把「连接中 · ①按地址查找 / ②直接连接 / ③重新扫描」写进状态栏与连接诊断页。
+Real-device measurements: ① often waited the full 10s and still failed, ② took about 18s to succeed, so the defaults were tightened to **6 / 15 / 6**;
+every stage change writes "Connecting · ① Looking up by address / ② Direct connect / ③ Rescanning" to the status bar and the connection diagnostics tab.
 
-重连时**从上次成功的地址开始**（记住 `last_address`），因此掉线后通常第 ① 段就恢复。
-界面的「重新扫描并连接」按钮走同一套三段式。
+Reconnects **start from the last successful address** (`last_address` is remembered), so after a drop stage ① usually recovers.
+The interface's "Rescan and connect" button uses the same three stages.
 
-## 界面
+## Interface
 
-| 页签 | 内容 |
+| Tab | Contents |
 |---|---|
-| 实时监控 | 三块大字 **当前温度 / 目标温度 / 模式**；其下 **输出功率占比** 进度条；一行诊断`供电 … 输入 … 当前功率 W(%) · 输出状态 · 加热时间`；**单图双轴折线**（温度红 `#c0392b`、功率青 `#00BCD4`，轴名 `温度 ℃` / `功率 W`，共用 X 轴与一套网格；**两个轴的下限都固定 0**，上限自适应）；**悬停十字准线 + 浮框**；一行摘要 `样本 N · 供电 … · 输入 … · 输出 … W`；**CSV 记录控件（完整/简洁 + 开始/停止）也在这里**；轮询/写间隔输入框（Enter 与失焦都提交） |
-| 加热 | T5 目标温度（**40~350℃**，越界/非数字不发帧并回退）；预设可读可写（**T4 标为「停止通道，固定 0℃」，写入按钮禁用**）；**挡位只有 T1/T2/T3**（与官方 APP 一致，选中即回显该挡位预设）；**「自定义目标」勾选**后才用输入框值覆盖预设；**开始加热**（先 0x05、必要时再 0x03）；**停止加热（选 T4 通道）** |
-| 回流焊 | 8 字段曲线读写（**每框旁标出手册范围**，任一越界则整条 0x06 不发）；当前挡位/W2 原值实时显示；**停止加热（目标置 0）**（启动回流仍无命令，U1 之外） |
-| 维修 | 4 组参数读写（同上，整条 0x0B 全合法才发）；**停止加热（目标置 0）** |
-| 设备 | 识别结果、GATT 特征、蓝牙名读写、重新识别、**诊断详情（只读：发送/接收各一段的字节带 + 逐字段解析表 + 计数）** |
-| 原始帧控制台 | HEX 发送 / 组帧发送、收发 hexdump、保存日志 |
-| 连接诊断 | 最近 20 条连接/断线事件（时间 + 事件 + 原因）、当前状态、**取消重连**、**重新扫描并连接**、可操作提示 |
+| Live monitor | three blocks of large digits **Current temperature / Target temperature / Mode**; below them the **output power share** bar; a diagnostic line `Supply … Input … Power W(%) · Output state · Heating time`; **one chart with two axes** (temperature red `#c0392b`, power cyan `#00BCD4`, axis names `Temp ℃` / `Power W`, sharing the X axis and one grid; **both axes start at 0**, the top adapts); **hover crosshair + tooltip**; a summary line `Samples N · supply … · input … · output … W`; **the CSV recording controls (Full/Compact + Start/Stop) are here too**; poll/write-gap entry boxes (Enter and losing focus both submit) |
+| Heating | T5 target temperature (**40~350℃**; out of range/non-numeric sends no frame and reverts); presets can be read and written (**T4 is labelled "stop heating", its write button disabled**); **only channels T1/T2/T3** (as in the official APP; selecting one echoes its preset); only with **"Custom target" ticked** does the entry override the preset; **Start heating** (0x05 first, then 0x03 if needed); **Stop heating (selects the T4 channel)** |
+| Reflow | read/write the 8-field curve (**the manual's range is shown next to each box**; if any is out of range the whole 0x06 isn't sent); live current channel/timer; **Stop heating** (there is still no command to start reflow, see U1) |
+| Repair | read/write the 4 parameter groups (same rules; the whole 0x0B is sent only if all valid); **Stop heating** |
+| Device | identification result, GATT characteristics, Bluetooth name read/write, identify again, **Diagnostics (read-only: byte strip + per-field decode table for the sent and received sections + counters)** |
+| Raw frame console | HEX send / build & send, TX/RX hexdump, save log |
+| Connection diagnostics | the latest 20 connect/disconnect events (time + event + reason), current state, **Cancel reconnect**, **Rescan and connect**, actionable hints |
 
-底部状态栏：TX/RX 帧数、CSV 行数、最近提示。
+Status bar at the bottom: TX/RX frame counts, CSV rows, latest hint.
 
-**线程模型**：bleak 与设备层回调都在 `AsyncRunner` 的独立 asyncio 线程，回调只往
-`queue.Queue` 投递，由 Tk `after()` 在主线程消费 —— 界面不阻塞 BLE，BLE 不被界面卡住。
+**Threading model**: bleak and the device-layer callbacks run in `AsyncRunner`'s separate asyncio thread; callbacks only post to
+a `queue.Queue`, which Tk's `after()` consumes on the main thread, so the interface never blocks BLE and BLE is never held up by the interface.
 
-## 日志与 CSV 落在哪
+## Where logs and CSVs go
 
-默认目录**固定为程序目录的上级** `<项目>/logs`（`logs.default_logs_dir()`），与当前工作
-目录无关 —— 双击启动、快捷方式启动、从任意 cwd 用命令行启动都写同一处：
+The default folder is **always the parent of the program folder**, `<project>/logs` (`logs.default_logs_dir()`), independent of the current working
+directory: double-click, shortcut, or command line from any cwd all write to the same place:
 
-- 启动后原始帧日志里会打印一行 `日志目录: <实际路径>`，不用猜；
-- 旧版本把日志写在 `<当前工作目录>/logs`。如果那里还留着 `.csv`，启动时会多打印一行
-  `发现旧日志目录 X，新日志写入 Y`，要旧数据就手工搬过去；
-- 想显式指定位置：`--log <文件>`（收发日志）与 `--csv <文件>`（曲线 CSV）；
-  界面里「保存日志」对话框也默认打开上面的日志目录，CSV 自动命名为
-  `hp20_curve_<时间>.csv` / `hp20_compact_<时间>.csv`。
+- after startup the raw frame log prints a line `Logs folder: <actual path>`, so there's no guessing;
+- older versions wrote logs to `<current working directory>/logs`. If `.csv` files are still there, startup prints an extra line
+  `Found old logs folder X; new logs are written to Y`; move the old data over by hand if you want it;
+- to choose the location explicitly: `--log <file>` (frame log) and `--csv <file>` (curve CSV);
+  in the interface the "Save log" dialog also opens in the logs folder above, and CSVs are named automatically
+  `hp20_curve_<time>.csv` / `hp20_compact_<time>.csv`.
 
-> 这是 2026-10 的一次**有意变更**：以前 (`atk_hp20.py`) 有一份同名 `default_logs_dir` 遮蔽了
-> `logs.py` 的实现，取值是 `os.getcwd()/logs`，于是"双击启动"和"命令行启动"日志落在不同地方。
+> This was a **deliberate change** in 2026-10: previously (`atk_hp20.py`) had a `default_logs_dir` of the same name that shadowed
+> `logs.py`'s implementation and used `os.getcwd()/logs`, so "double-click start" and "command-line start" put logs in different places.
 
-### CSV 列
+### CSV columns
 
-- **完整 CSV**（表头已中文化，仿手机 APP；**列序与数值不变**）：
-  `时间,ISO时间,当前温度(℃),目标温度(℃),输出功率(W),供电功率(W),功率占比(%),输入电压(0.1V),模式,模式名,挡位,输出状态,W2原始,计时`
-- **简洁 CSV**（不变）：`时间,V(℃),A(W)`
+- **Full CSV** (header text in the interface language; **column order and values are the same in both languages**):
+  English: `Time,ISO time,Current temp (℃),Target temp (℃),Output power (W),Supply power (W),Power share (%),Input voltage (0.1V),Mode,Mode name,Channel,Output state,W2 raw,Timer`
+  Chinese (`--lang zh`): `时间,ISO时间,当前温度(℃),目标温度(℃),输出功率(W),供电功率(W),功率占比(%),输入电压(0.1V),模式,模式名,挡位,输出状态,W2原始,计时`
+- **Compact CSV** (matches the phone APP's three columns): `Time,V(℃),A(W)` (Chinese: `时间,V(℃),A(W)`)
 
-## 启动即连接
+## Connect on startup
 
-只要给了 `--address` 或 `--name`（以及 `--sim`），GUI 启动后 150 ms 就自动发起连接，
-不需要手动点「连接」；`--smoke` 也会先连上再计时。没给地址/名字时保持手动模式。
+Whenever `--address` or `--name` (or `--sim`) is given, the GUI starts connecting 150 ms after startup,
+without clicking "Connect"; `--smoke` also connects first and then starts its timer. Without an address/name it stays in manual mode.
 
-## 无 GUI 只读自检：`--probe`
+## Read-only check without the GUI: `--probe`
 
 ```powershell
-python atk_hp20.py --probe AA:BB:CC:DD:EE:FF     # 地址
-python atk_hp20.py --probe HP20                  # 或广播名（非 MAC 即按名匹配）
-python atk_hp20.py --probe <SIM 地址> --sim      # 离线演示 / CI
+python atk_hp20.py --probe AA:BB:CC:DD:EE:FF     # address
+python atk_hp20.py --probe HP20                  # or advertised name (anything that isn't a MAC is matched by name)
+python atk_hp20.py --probe <SIM address> --sim   # offline demo / CI
 ```
 
-行为：连接 → 打印**设备地址 + 连接耗时** → 握手识别 → 读 预设 / 回流 / 维修 / 设备名 →
-打印一行状态帧解析 → 打印**总耗时** → 退出（方便用户报障时贴这一段）。
+Behaviour: connect → print **device address + connect time** → handshake/identify → read presets / reflow / repair / device name →
+print one decoded status frame → print the **total time** → exit (handy for pasting into a bug report).
 
-- **只读**：只会发 `0x00`(识别) 与 `0x04/0x07/0x0C/0x09/0x0A`(读/轮询)，**绝不写任何参数**（有单测断言）；
-- 退出码：`0` 正常，`1` 有设备但数据/状态异常，`2` 未连上（CI 可当跳过）；
-- 用途：真机验收、用户一键排障、CI 冒烟。
-- 分工：**`--probe` 只读真机**、**`--selftest` 用模拟设备**、**真机写操作走 GUI**。
+- **Read-only**: only sends `0x00` (identify) and `0x04/0x07/0x0C/0x09/0x0A` (read/poll), and **never writes any parameter** (asserted by a unit test);
+- exit codes: `0` OK, `1` device present but data/status abnormal, `2` not connected (CI can treat it as skipped);
+- uses: real-device acceptance, one-step user troubleshooting, CI smoke test.
+- Division of labour: **`--probe` reads the real device only**, **`--selftest` uses the simulated device**, **real-device writes go through the GUI**.
 
-## 连接排障
+## Connection troubleshooting
 
-1. **扫不到设备**：先直接 `--address <地址>` 或界面「重新扫描并连接」——三段式里前两段都不依赖广播。
-   若三段全失败，状态栏/诊断页显示「设备未广播：可能正被手机 APP 占用，或已进入休眠/断开电源……」。
-2. **连上但中途 Not connected**：后台自动重连（退避 1/2/4/8 s，最多 4 次），成功后再握手识别并恢复轮询；
-   UI 显示「重连中(第 n/4 次)」，可随时「取消重连」。
-3. **同一台设备不要多人同时连**：BLE 从机会被占用，第二方连接会让先连的一方掉线。
-4. **命令偶发超时**：默认 2000 ms；仍超时会记「应答超时」，可调 `--timeout`。
-5. 应答抖动时不要猛点按钮：写命令是单命令在途，忙时会被拒绝并记日志。
+1. **Device not found by scan**: use `--address <address>` directly, or "Rescan and connect" in the interface; the first two of the three stages don't depend on advertising.
+   If all three fail, the status bar/diagnostics tab shows "Device not advertising: it may be in use by the phone app, asleep, or powered off……".
+2. **Connected, then Not connected midway**: automatic reconnect in the background (backoff 1/2/4/8 s, at most 4 times); after success it identifies again and resumes polling;
+   the interface shows "Reconnecting (n/4)", and "Cancel reconnect" is available at any time.
+3. **Don't have several people connect to one device at once**: the BLE peripheral gets taken, and a second connection drops whoever connected first.
+4. **Occasional command timeouts**: default 2000 ms; persistent timeouts are logged as "Reply timed out"; adjust with `--timeout`.
+5. Don't hammer the buttons when replies are jittery: write commands are one-in-flight and are rejected and logged when busy.
 
-## 计时编码的定论（N 阶段，反转了两次）
+## Final word on the timer encoding (phase N, reversed twice)
 
-`W2` 是 **64 进制打包的 MM:SS**（每分钟 **64** 个单位，每真实秒 -1），**不是 60 进制、也不是总秒数**。
-官方 APP 的 `heartTimeStr` 就是这么多，之前的「按秒数换算」是错的。
+`W2` is **MM:SS packed in base 64** (**64** units per minute, -1 per real second), **neither base 60 nor total seconds**.
+The official APP's `heartTimeStr` does exactly this; the earlier "convert as seconds" was wrong.
 
-决定性锚点（用户口述设置值 vs 帧内原始值）：
+Decisive anchors (values the user said they set vs raw values in the frame):
 
-| 设置 | 原始 W2 | 64 进制解码 |
+| Setting | Raw W2 | Base-64 decode |
 |---|---|---|
-| 加热超时 25 min | **1600** = 25 × 64 | `25:00` |
-| 休眠时间 20 min | **1280** = 20 × 64 | `20:00` |
-| 20 min 倒计时途中 | 1229 | `19:13` |
-| 30 min 设置途中 | 1832 | `28:40` |
-| 计时未启用 | 0x29BF（SS=63） | `OFF` |
+| Heating timeout 25 min | **1600** = 25 × 64 | `25:00` |
+| Sleep time 20 min | **1280** = 20 × 64 | `20:00` |
+| Partway through a 20 min countdown | 1229 | `19:13` |
+| Partway through a 30 min setting | 1832 | `28:40` |
+| Timer not enabled | 0x29BF (SS=63) | `OFF` |
 
-两个设置值精确等于「分钟 × 64」，不可能是巧合。**SS>=60 即 OFF**，这正是官方 APP 的哨兵判定。
+Both set values are exactly "minutes × 64", which can't be a coincidence. **SS>=60 means OFF**, which is exactly the official APP's sentinel check.
 
-实现：`format_timer(w2)` → `MM=(w2>>6)&0x7F`、`SS=w2&0x3F`，SS>=60 返回 `OFF`；字段名 `timer_packed`（打包值，不是秒）。
-注意 `SS=60..63` 是非法秒：真机会不会经过这 4 个值未实测，**模拟设备**按「设备不显示非法秒」处理（跨分钟直接跳到 59 秒）。
+Implementation: `format_timer(w2)` → `MM=(w2>>6)&0x7F`, `SS=w2&0x3F`, returns `OFF` when SS>=60; the field is named `timer_packed` (a packed value, not seconds).
+Note that `SS=60..63` are invalid seconds: whether the real device passes through these 4 values hasn't been measured; the **simulated device** assumes "the device never shows invalid seconds" (it jumps straight to 59 seconds across a minute boundary).
 
-## 连接总预算（M 阶段新增）
+## Total connect budget (added in phase M)
 
-三段式 + 退避全跑满会到 90 s 以上（真机实测一次 **94.5 s**），用户只能干等。
-现在 `ConnectionManager` 有 **总预算 45 s**（`DEFAULT_TOTAL_BUDGET_S`）：
+Three stages + full backoff can exceed 90 s (one real-device measurement took **94.5 s**), and the user could only wait.
+Now `ConnectionManager` has a **total budget of 45 s** (`DEFAULT_TOTAL_BUDGET_S`):
 
-- 每段超时都按「剩余预算」裁剪（`min(段超时, remaining)`），并用 `asyncio.wait_for` 硬钉住总耗时；
-- 预算用完就停手，发 `give_up` + 可操作提示：
-  **「设备未响应：可能正被手机 APP 占用，请关闭手机蓝牙后重试。（本次已用 Xs，超过 Ys 预算，已停止重试）」**；
-- 界面在等待期间每秒刷新 `②直接连接 … 12s`（`progress_text()`），让用户看到在动；
-- 用例：`NeverTransport` 三段全失败 → 断言耗时 ≤ 预算、事件序列含 `give_up` 与该文案、每段超时被裁剪。
+- each stage's timeout is clipped to "remaining budget" (`min(stage timeout, remaining)`), and `asyncio.wait_for` pins down the total time;
+- when the budget runs out it stops, emitting `give_up` + an actionable hint:
+  **"Device not responding: it may be in use by the phone app. Turn off Bluetooth on the phone and try again. (This attempt took Xs, over the Ys budget; stopped retrying.)"**;
+- while waiting the interface refreshes `② Direct connect … 12s` every second (`progress_text()`) so the user can see it's moving;
+- test: `NeverTransport` fails all three stages → asserts time ≤ budget, the event sequence contains `give_up` and that text, and each stage timeout is clipped.
 
-## 维修 4 组名称（U4 结案，用户真机确认）
+## Names of the 4 repair groups (U4 closed, confirmed by the user on the real device)
 
-用户在设备面板翻到：组1 **除胶(Debond)**、组2 **分层(Delam)**、组3 **贴合(LAM)**、组4 **植球(Reballing)**。
-`hp20_commands.REPAIR_GROUPS` 与 `REPAIR_LABELS`（维修页 8 个输入框标签）已统一成
-「中文 + 英文别名」，`mode=4` 的 `slot_text` 也直接用同一份常量（单一出处，不会漂）。
+On the device panel the user found: group 1 **Debond (除胶)**, group 2 **Delam (分层)**, group 3 **LAM (贴合)**, group 4 **Reballing (植球)**.
+`hp20_commands.repair_groups()` and `repair_labels()` (the labels of the 8 entry boxes on the repair tab) come from the same `i18n.py` entries,
+and the `slot_text` for `mode=4` uses the same source (one place, so they can't drift).
 
-## 原始帧控制台：暂停/恢复自动滚动（P 阶段新增）
+## Raw frame console: pause/resume auto-scroll (added in phase P)
 
-- 默认**跟随最新**（新帧到达滚到底）；
-- 工具行按钮文案随状态切换：`暂停自动滚动` / `恢复自动滚动`，暂停时旁边出现橙字
-  「已暂停（向上滚动时自动暂停）」；
-- **用户在列表里向上滚**（滚轮/PageUp）→ 自动暂停；点「恢复」→ 跳到底并继续跟随；
-- **清空日志**后自动恢复跟随；
-- 判定逻辑抽成纯函数 `should_follow(manual_follow, yview_end)` + `scroll_at_bottom()`（有单测覆盖）。
+- By default it **follows the newest** (scrolls to the bottom when new frames arrive);
+- the toolbar button text switches with the state: `Pause auto-scroll` / `Resume auto-scroll`; while paused an orange
+  "Paused" appears next to it;
+- **scrolling up in the list** (mouse wheel/PageUp) → pauses automatically; clicking "Resume" → jumps to the bottom and follows again;
+- **Clear log** resumes following automatically;
+- the decision logic is in the pure functions `should_follow(manual_follow, yview_end)` + `scroll_at_bottom()` (covered by unit tests).
 
-## 设备页长文本不再被截断（P 阶段 bug 修复）
+## Long text on the device tab no longer cut off (phase P bug fix)
 
-「识别结果」块改成 `grid` + `columnconfigure(0, weight=1)` + `sticky="ew"`，
-长文本标签按容器宽度动态设置 `wraplength`（`_wrap_label()`）。
-窗口 `minsize` 收到 **1000×700**，实测：
+The "Identification" block now uses `grid` + `columnconfigure(0, weight=1)` + `sticky="ew"`,
+and long text labels set `wraplength` from the container width (`_wrap_label()`).
+The window `minsize` was reduced to **1000×700**; measured:
 
-| 窗口 | 标签可用宽 | wraplength | 结果 |
+| Window | Usable label width | wraplength | Result |
 |---|---|---|---|
-| 1180×880 | 1120 px | 1116 | 单行完整显示 |
-| 1000×700 | 940 px | 936 | 单行完整显示；更长的文本换行（实测 827px 文本折成 2 行） |
+| 1180×880 | 1120 px | 1116 | shown in full on one line |
+| 1000×700 | 940 px | 936 | shown in full on one line; longer text wraps (an 827px text measured as 2 lines) |
 
-## 连接按钮状态机（L 阶段 bug 修复 + 可取消）
+The English fork was checked again at both sizes: no widget is clipped (the device drop-down shrinks to fit, and the Reflow/Repair status line has its own row).
 
-断开或连接失败后必须把「连接」恢复可用，否则用户被锁在「点不了」状态。
-状态由纯函数 `link_button_states(connected, connecting)` 决定：
-已连接 → (连接 disabled, 断开 normal)；**连接中 → (连接 normal，文案变「取消连接」, 断开 disabled)**；
-其余（未连接/断开后/扫描完成）→ (连接 normal, 断开 disabled)。
+## Connect button state machine (phase L bug fix + cancellable)
 
-**连接中可取消**（用户反馈：连错设备只能硬等 45s 总预算走完）：
-点「取消连接」→ 中断当前正在等待的那一段（①查找 / ②直连 / ③扫描都算）→ 释放 BLE 客户端
-（`transport._cleanup()`）→ 状态回「未连接」→ 按钮恢复「连接」，**不触发自动重连**，
-可以立刻重新扫描/连接；状态栏给出「已取消连接（耗时 Xs）」。
+After disconnecting or a failed connect, "Connect" must become usable again, or the user is stuck unable to click.
+The state comes from the pure function `link_button_states(connected, connecting)`:
+connected → (Connect disabled, Disconnect normal); **connecting → (Connect normal, text changes to "Cancel connect", Disconnect disabled)**;
+otherwise (not connected/after disconnect/scan done) → (Connect normal, Disconnect disabled).
 
-## 未确认项（含风扇）
+**Connecting can be cancelled** (user feedback: after connecting to the wrong device you could only wait out the 45s total budget):
+click "Cancel connect" → interrupt whichever stage is waiting (① lookup / ② direct / ③ scan) → release the BLE client
+(`transport._cleanup()`) → state back to "not connected" → the button returns to "Connect", **no automatic reconnect is triggered**,
+and you can scan/connect again right away; the status bar says "Cancelled connection (took Xs)".
 
-- **风扇完全不上报**：面板 1~5 档风速是固件本地量，状态帧里**没有任何风扇信息**。
-  曾把 `W2 bit13` 当"是否运转"，已用同一次会话的三组帧证伪（保温 0x04C5 / 加热 0x04C3 / 恢复 0x04C1
-  的 bit13 全为 0，而风扇确实在转）；唯一 bit13=1 的样本全是 `W2=0x29BF`（加热超时未启用的哨兵常量）
-  本身第 13 位为 1。界面因此只标注「风扇 不可读（固件不上报）」，不做任何派生。
-- **计时**：W2 是 64 进制打包（见上一节）。它是设备本地设置，协议没有读写命令，界面数值可能滞后于面板；
-  `SS=60..63` 的取值在真机上是否出现仍未实测（官方 APP 与我们都会显示 OFF）。
-- **风扇**：`W2=0x29BF` 是「加热超时未启用」的哨兵常量，它的第 13 位曾被误当风扇位——
-  已证伪（见上）。界面不再显示风扇状态，只写「不可读」。
+## Unconfirmed items (including the fan)
 
-| 编号 | 项目 | 本实现的处理 |
+- **The fan is not reported at all**: the panel's 1~5 fan speeds are local to the firmware; the status frame has **no fan information whatsoever**.
+  `W2 bit13` was once taken as "running or not"; three sets of frames from one session disproved it (holding 0x04C5 / heating 0x04C3 / recovering 0x04C1
+  all have bit13 = 0, while the fan was definitely spinning); the only samples with bit13=1 are all `W2=0x29BF` (the "heating timeout not enabled" sentinel constant),
+  whose bit 13 is simply 1. The interface derives nothing from it.
+- **Timer**: W2 is packed in base 64 (see the section above). It is a local device setting with no read/write command in the protocol, so the displayed value may lag the panel;
+  whether `SS=60..63` ever occurs on the real device is still unmeasured (both the official APP and this program would show OFF).
+
+| ID | Item | How this implementation handles it |
 |---|---|---|
-| U1 | 没有独立 stop 命令 | **已由实测解决**：停止 = 目标温度置 0（见上），按钮已启用 |
-| — | W2 bit14「单位位」 | 真机从不置位 → 单位固定 ℃，bit14 仅诊断 |
-| U7 | mode 其余取值（文档 4=维修、8=主页） | 只映射实测 0/2，其余显示「未知(n)」；保留 `mode4` 诊断 |
-| — | 协议无「启动回流/启动维修」命令 | 界面只同步参数；挡位/计时从实时状态读回 |
-| — | 停止加热是否等价于「切换模式」 | 不等价：只把目标压低，设备模式不变（实测 mode 仍为 2） |
+| U1 | no separate stop command | **resolved by measurement**: stop = select the T4 stop channel (see above), button enabled |
+| — | W2 bit14 "unit bit" | never set on the real device → the unit is fixed at ℃, bit14 is diagnostic only |
+| U7 | other mode values (docs: 4=repair, 8=home) | mapped per the manual; anything else shows "Unknown (n)" |
+| — | the protocol has no "start reflow/start repair" command | the interface only syncs parameters; channel/timer are read back from the live status |
+| — | is stopping heating the same as "switching mode"? | no: it only lowers the target; the device mode doesn't change (measured mode still 2) |
 
-## 测试
+## Tests
 
 ```powershell
-python -m unittest discover -s winapp -p "test_*.py"   # 256 项
+python -m unittest discover -s winapp -p "test_*.py"
 ```
 
-- `test_framing.py`：LRC/组帧（真实示例帧逐字节）、EL15 基准帧、长度驱动解析（拆包/粘包/重同步/坏帧）。
-- `test_commands.py`：读 `protocol/hp20_commands.json` 逐字节比对 11 条命令 + 16 条示例帧、时序常量
-  （文档 1000ms 与运行时 2000ms 分别断言）、实测语义解码（[0:2] 温度含负值、[3:5] 不是温度、
-  mode 0/2、挡位、功率单位待定、W2）、**停止帧字节 `AF 09 02 03 03 04 00 00 3C`**、无独立 stop 命令。
-- `test_real_frames.py`：真机抓包回归夹具（FF FF 识别帧、1 字节 ACK、状态帧逐字段、默认参数），
-  含 **F 阶段 W2 回归**：真机帧 `…3C 00 41 C8 00 02 06 3C 20 BF 29 70`（W2=0x29BF）
-  断言「永不产出 38:63 这类 MM:SS」；**G 阶段帧** `DF 09 02 0A 0B 42 00 8C 16 01 02 0B 42 20 BF 29 C5`
-  （66℃ / 供电 140W / 输入 27.8V / 输出 11W(7.9%) / 目标 66 / T1 / mode 2）与**旧电源 65W·20.0V 变体**
-  互相独立（换电源不影响温度等字段）。
-- `test_device.py`：识别/非 HP20 阻断、忙拒、写间隔、写时暂停轮询、超时、空 ACK、重试、W2 补读、
-  **开始加热帧顺序**（target=None 只发 0x05；自定义目标在 0x05 之后；等于预设则跳过；选挡失败不发 0x03）、
-  **开始加热（先 0x03 后 0x05，设温失败则不再发 0x05）**、**停止加热帧与日志**、停止/开始串行化。
-- `test_connection.py`：**三段式顺序**（①命中只走 ①；①失败走 ②；①②失败走 ③；三段全失败才退避）、
-  退避序列 1/2/4/8s、每次重新扫描、**重连从上次地址开始**、扫不到的可操作提示、自动重连、取消重连。
-- `test_commands.py` 的 I 阶段新增：计时四例（`0x04B2→18:50`、`0x03C4→15:04`、`0x29BF→OFF`、`0x0000→00:00`）、
-  计时是 64 进制打包（`1600→25:00`、`1280→20:00`、`1229→19:13`、`1832→28:40`、`0x29BF→OFF`、`0x03FF→OFF`）
-  （**必须**得到 `19:13`——官方 APP 的 64 进制位域是对的）、输出状态三值、模式六值 + `slot_text` 随模式解释
-  （含 mode=1 必为 PH/SK/RF/CL 的防抄错表断言）、**帧内无风扇字段**（断言 `fan_on/fan_text` 不存在，
-  且 0x29BF / 0x04C3 / 0x2000 都不产生风扇语义）。
-- `test_ui_style.py`：**配色断言**（功率线 #00BCD4 != 温度线 #c0392b）、悬浮框功率显示 W、
-  **连接按钮状态机**（断开/扫描完成 enabled、连接中显示「取消连接」且可点）。
-- `test_ui_follow.py`（P 阶段新增）：自动滚动纯状态函数（底部→跟随、向上滚→不跟随、手动恢复→跟随、阈值）。
-- `test_ui_interval.py`（O 阶段新增）：`parse_interval` 九例、**Enter/失焦提交后设备层 poll_interval 生效**、
-  越界回退并提示、CSV 控件归属监控页、主界面文案**反向断言**（不含 `payload[` / `W1&` / `风扇 不可读` / `W2=`）。
-- `test_logs.py`（L 阶段新增）：CSV **UTF-8 BOM**（读回前 3 字节 EF BB BF）、完整/简洁两种表头、
-  简洁行格式 `00:00:00:000,50.0,0`、`_elapsed_text` 换算。
-- `test_chart.py` 重写为单图双轴：`dual_axis()` 返回（温度序列, 功率序列, 左轴范围, 右轴范围）、
-  双轴共用一块绘图区的端点对齐、`power_bar(44/45*100) ≈ 0.978`、取点与浮框。
-- `test_connection.py` 的 M 阶段新增：总预算（三段全失败 ≤ 预算 + `give_up` 文案）、
-  段超时按剩余裁剪、`progress_text()` 显示「段 … 秒」、默认 45 s。
-- `test_chart.py`：双图布局、**悬停取点换算**（缩放后仍准确）、坐标夹紧、刻度、悬浮框内容。
-- `test_sim.py`：实测命令集、热学行为、**加热计时 1:1 秒递减（30:00 → 28:59 → 停热 OFF）**、**目标置 0 立即功率归零并回落**、阶段推进、断链模拟、端到端 + CSV。
-- `test_gui_startup.py`：**启动排程决策**（给 --address/--name/--sim 必须自动连接；纯手动模式不连；
-  可注入 schedule 断言排了哪些启动任务）—— 这条直接守住「带地址启动却不连接」的回归。
-- `test_probe.py`：**--probe 只读性质**（断言发出的 cmd 全部落在读类集合里、写命令一个没有）、
-  输出字段、退出码 0 / 1（无状态帧）/ 2（连不上）。
-- `test_transport.py`：BLE 特征按属性选择（fff1 单特征双用、notify/write 分离、显式 UUID 覆盖、缺失报错）。
+- `test_framing.py`: LRC/frame building (real example frames byte for byte), EL15 reference frames, length-driven parsing (split/merged packets, resync, bad frames).
+- `test_commands.py`: reads `protocol/hp20_commands.json` and compares the 11 commands + 16 example frames byte for byte, timing constants
+  (the documented 1000ms and the runtime 2000ms asserted separately), decoding with the measured meanings ([0:2] temperature including negatives, [3:5] not a temperature,
+  mode values, channels, power units, W2), **stop frame bytes**, no separate stop command.
+- `test_real_frames.py`: regression fixtures from real-device captures (FF FF identify frame, 1-byte ACK, status frame field by field, default parameters),
+  including the **phase F W2 regression**: real frame `…3C 00 41 C8 00 02 06 3C 20 BF 29 70` (W2=0x29BF)
+  asserts "never produces an MM:SS like 38:63"; the **phase G frame** `DF 09 02 0A 0B 42 00 8C 16 01 02 0B 42 20 BF 29 C5`
+  (66℃ / supply 140W / input 27.8V / output 11W (7.9%) / target 66 / T1 / mode 2) and the **old 65W·20.0V supply variant**
+  are independent (swapping the supply doesn't affect temperature and other fields).
+- `test_device.py`: identification/non-HP20 blocking, busy rejects, write gap, polling paused while writing, timeouts, empty ACKs, retries, W2 re-reads,
+  **start-heating frame order** (target=None sends only 0x05; a custom target comes after 0x05; skipped when equal to the preset; no 0x03 if selecting the channel fails),
+  **stop-heating frame and log**, stop/start serialisation.
+- `test_connection.py`: **three-stage order** (① hit uses only ①; ① fails → ②; ① and ② fail → ③; back off only when all three fail),
+  backoff sequence 1/2/4/8s, a fresh scan each time, **reconnect starts from the last address**, actionable hint when nothing is found, automatic reconnect, cancel reconnect;
+  phase M additions: total budget (all three fail ≤ budget + `give_up` text), stage timeouts clipped to the remainder, `progress_text()` shows "stage … seconds", default 45 s.
+- `test_commands.py` phase I additions: four timer cases (`0x04B2→18:50`, `0x03C4→15:04`, `0x29BF→OFF`, `0x0000→00:00`),
+  the timer is base-64 packed (`1600→25:00`, `1280→20:00`, `1229→19:13`, `1832→28:40`, `0x29BF→OFF`, `0x03FF→OFF`)
+  (it **must** give `19:13`: the official APP's base-64 bit fields are right), the three output states, the six modes + `slot_text` interpreted by mode
+  (including the guard that mode=1 must be PH/SK/RF/CL), **no fan field in the frame** (asserts `fan_on/fan_text` don't exist,
+  and 0x29BF / 0x04C3 / 0x2000 produce no fan meaning).
+- `test_ui_style.py`: **colour assertions** (power line #00BCD4 != temperature line #c0392b), tooltip power shown in W,
+  **connect button state machine** (enabled after disconnect/scan, "Cancel connect" while connecting and clickable).
+- `test_ui_follow.py` (phase P): pure auto-scroll state functions (at bottom → follow, scrolled up → don't follow, manual resume → follow, threshold).
+- `test_ui_interval.py` (phase O): nine `parse_interval` cases, **after Enter/focus-out the device layer's poll_interval takes effect**,
+  out-of-range values revert with a hint, the CSV controls belong to the monitor tab, **negative assertions** on main-screen text (no `payload[` / `W1&` / `W2=`).
+- `test_logs.py` (phase L): CSV **UTF-8 BOM** (the first 3 bytes read back are EF BB BF), the Full/Compact headers,
+  compact row format `00:00:00:000,50.0,0`, `_elapsed_text` conversion.
+- `test_chart.py`, rewritten for one chart with two axes: `dual_axis()` returns (temperature series, power series, left-axis range, right-axis range),
+  the end points of both axes line up in the shared plot area, `power_bar(44/45*100) ≈ 0.978`, point picking and the tooltip; hover point conversion (still accurate after resizing), coordinate clamping, ticks.
+- `test_sim.py`: measured command set, thermal behaviour, **heating timer counting down 1:1 in seconds (30:00 → 28:59 → OFF after stopping)**, **target set to 0 drops power to zero at once and the temperature falls**, stage progression, disconnect simulation, end to end + CSV.
+- `test_gui_startup.py`: **startup scheduling decisions** (with --address/--name/--sim it must connect automatically; pure manual mode doesn't;
+  an injectable schedule asserts which startup tasks were scheduled); this directly guards the "started with an address but didn't connect" regression.
+- `test_probe.py`: **--probe is read-only** (asserts every cmd sent is in the read set and no write command at all),
+  output fields, exit codes 0 / 1 (no status frame) / 2 (can't connect).
+- `test_i18n.py` (English fork): every translation key has both languages with matching placeholders, no Chinese in the English text or in the code outside `i18n.py`, `--lang zh` switches `--help`.
