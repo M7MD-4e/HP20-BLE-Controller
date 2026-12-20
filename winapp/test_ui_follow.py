@@ -1,4 +1,4 @@
-"""P 阶段：原始帧控制台「暂停/恢复自动滚动」的纯状态函数。"""
+"""Phase P: pure state functions for the raw frame console's "pause/resume auto-scroll"."""
 import unittest
 
 import atk_hp20 as app_mod
@@ -16,7 +16,7 @@ class TestShouldFollow(unittest.TestCase):
         self.assertFalse(app_mod.should_follow(False, 1.0))
 
     def test_manual_resume_at_bottom_follows(self):
-        """点「恢复」后（会 see("end")）应重新跟随。"""
+        """After clicking "Resume" (which calls see("end")) it must follow again."""
         self.assertFalse(app_mod.should_follow(False, 1.0))
         self.assertTrue(app_mod.should_follow(True, 1.0))
 

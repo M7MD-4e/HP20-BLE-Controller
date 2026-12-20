@@ -1,19 +1,19 @@
-"""HP20 帧层：组帧、LRC、长度驱动的流式解析（设备无关）。
+"""HP20 frame layer: frame building, LRC, length-driven stream parsing (device-agnostic).
 
-帧结构（docs/hp20_protocol.md §4）：
+Frame structure (docs/hp20_protocol.md §4):
     <header> <dev_id> <family> <cmd> <length> <payload[length]> <LRC>
-    header = 0xAF(请求) / 0xDF(应答·通知)，总长 = 6 + length
-    LRC    = (256 - (sum(所有 LRC 之前的字节) & 0xFF)) & 0xFF   ← 含 header
-    dev_id | family<<8 即 16 位型号头（HP20 = 0x0209）
+    header = 0xAF (request) / 0xDF (response/notification), total length = 6 + length
+    LRC    = (256 - (sum(all bytes before the LRC) & 0xFF)) & 0xFF   <- includes the header
+    dev_id | family<<8 is the 16-bit model header (HP20 = 0x0209)
 
-本模块不含任何机型常量：dev_id/family 由调用方给出；帧头等字面量统一派生自
-proto_const.Proto（唯一真源），这里只做流式解析。
+This module holds no device-specific constants: dev_id/family come from the caller; header literals are all
+derived from proto_const.Proto (the single source of truth). This module only does stream parsing.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from proto_const import Proto      # 帧头/长度上限的唯一真源
+from proto_const import Proto      # single source of truth for frame headers / length limit
 
 
 REQ_HEADER = Proto.REQ_HEADER
@@ -34,9 +34,9 @@ def build_frame(cmd: int, payload: bytes = b"", *, dev_id: int, family: int,
                 header: int = REQ_HEADER) -> bytes:
     payload = bytes(payload)
     if len(payload) > MAX_PAYLOAD:
-        raise ValueError(f"payload 超过 {MAX_PAYLOAD} 字节: {len(payload)}")
+        raise ValueError(f"payload exceeds {MAX_PAYLOAD} bytes: {len(payload)}")
     if not (0 <= dev_id <= 0xFF and 0 <= family <= 0xFF and 0 <= cmd <= 0xFF):
-        raise ValueError("dev_id/family/cmd 必须是单字节")
+        raise ValueError("dev_id/family/cmd must each be a single byte")
     head = bytes((header, dev_id, family, cmd, len(payload))) + payload
     return head + bytes((compute_lrc(head),))
 
@@ -68,37 +68,38 @@ class Frame:
 
 
 def parse_frame(raw: bytes) -> Frame:
-    """严格解析单帧；长度字段或 LRC 不符时抛 ValueError。"""
+    """Strictly parse a single frame; raises ValueError if the length field or LRC does not match."""
     raw = bytes(raw)
     if len(raw) < MIN_FRAME_LEN:
-        raise ValueError(f"帧过短({len(raw)}): {to_hex(raw)}")
+        raise ValueError(f"frame too short ({len(raw)}): {to_hex(raw)}")
     if raw[0] not in (REQ_HEADER, RESP_HEADER):
-        raise ValueError(f"未知 header {raw[0]:02X}: {to_hex(raw)}")
+        raise ValueError(f"unknown header {raw[0]:02X}: {to_hex(raw)}")
     length = raw[4]
     if len(raw) != MIN_FRAME_LEN + length:
-        raise ValueError(f"长度字段={length} 但帧长={len(raw)}: {to_hex(raw)}")
+        raise ValueError(f"length field={length} but frame length={len(raw)}: {to_hex(raw)}")
     if raw[-1] != compute_lrc(raw[:-1]):
-        raise ValueError(f"LRC 不符(应为 {compute_lrc(raw[:-1]):02X}): {to_hex(raw)}")
+        raise ValueError(f"LRC mismatch (expected {compute_lrc(raw[:-1]):02X}): {to_hex(raw)}")
     return Frame(raw[0], raw[1], raw[2], raw[3], raw[5:5 + length], raw)
 
 
 class FrameParser:
-    """长度驱动的应答流解析器（FrameParser::feed @0x43565c 语义）。
+    """Length-driven response stream parser (semantics of FrameParser::feed @0x43565c).
 
-    - 跨 notify 分包累积：不足一帧就等下一包
-    - 单包多帧：循环产出
-    - 帧前垃圾字节丢弃；LRC 错帧静默丢弃（不产出、不报错）
-    - LRC 错时逐字节重同步：App 是整帧丢弃，但长度字段被写坏时那样会把后面的
-      好帧一起吃掉，这里取更稳的重同步，对外行为同样只是"坏帧不产出"
+    - Accumulates across notify packets: waits for the next packet if a frame is incomplete
+    - Several frames in one packet: yields them in a loop
+    - Garbage bytes before a frame are dropped; frames with a bad LRC are silently dropped (not yielded, no error)
+    - On a bad LRC, resynchronise byte by byte: the App drops the whole frame, but if the length field is
+      corrupted that also swallows the good frames after it. We take the more robust resync; the external
+      behaviour is still just "bad frames are not yielded"
     """
 
     def __init__(self, header: int = RESP_HEADER, max_payload: int = MAX_PAYLOAD) -> None:
         self._buf = bytearray()
         self._header = bytes((header,))
         self._max_payload = max_payload
-        self.dropped = 0     # 被丢弃的垃圾字节
-        self.bad_lrc = 0     # LRC/长度字段非法次数
-        self.frames = 0      # 成功产出的帧数
+        self.dropped = 0     # garbage bytes dropped
+        self.bad_lrc = 0     # count of invalid LRC/length fields
+        self.frames = 0      # frames successfully yielded
 
     @property
     def pending(self) -> int:

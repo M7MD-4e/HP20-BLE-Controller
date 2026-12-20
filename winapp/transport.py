@@ -1,7 +1,7 @@
-"""传输层: 抽象接口 + 真实 BLE(bleak) + 独立 asyncio 事件循环桥。
+"""Transport layer: abstract interface + real BLE (bleak) + a bridge to a separate asyncio event loop.
 
-bleak 全部运行在 AsyncRunner 的独立线程里, Tk 主线程只做 submit/轮询 future,
-因此 BLE IO 永远不会阻塞界面。
+bleak runs entirely in AsyncRunner's own thread; the Tk main thread only submits work and polls futures,
+so BLE IO never blocks the UI.
 """
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-try:  # bleak 只服务真实 BLE; 缺失时 --sim 仍应可用
+from i18n import t
+
+try:  # bleak is only needed for real BLE; --sim must still work without it
     from bleak import BleakClient, BleakScanner
     from bleak.backends.device import BLEDevice
     BLEAK_ERR: str | None = None
@@ -21,10 +23,10 @@ except Exception as _exc:  # noqa: BLE001
     BLEAK_ERR = str(_exc)
 
 
-# 真机实测（2026 真机 AA:BB:CC:DD:EE:FF）：service fff0，char fff1[notify,write-without-response]
-# 同时收发；fff2[notify,read]，fff3[write-without-response]。APK 字符串里的 ff01/ff02/ffff
-# 在真机上并不存在，所以特征一律"发现后按属性挑"，不按 UUID 写死
-# （UUID 常量本身已无消费者，2026-10 删除，避免被当成"可用 API"再引回来）。
+# Measured on the real device (2026, AA:BB:CC:DD:EE:FF): service fff0, char fff1 [notify, write-without-response]
+# does both directions; fff2 [notify, read], fff3 [write-without-response]. The ff01/ff02/ffff in the APK strings
+# don't exist on the real device, so characteristics are always "picked by properties after discovery", never hard-coded by UUID
+# (the UUID constants had no users left and were removed in 2026-10, so nobody brings them back as a "usable API").
 class TransportError(RuntimeError):
     pass
 
@@ -44,7 +46,7 @@ class ScanResult:
 
 
 class Transport(abc.ABC):
-    """上层只依赖这 6 个成员。"""
+    """The upper layers depend only on these 6 members."""
 
     def __init__(self) -> None:
         self.on_data: Callable[[bytes], None] | None = None
@@ -73,14 +75,14 @@ class Transport(abc.ABC):
         ...
 
     async def find_by_address(self, address: str, timeout: float = 10.0) -> "ScanResult | None":
-        """第 1 段：按已知地址查（实机走 Windows 缓存，不需要广播）。默认实现是扫描匹配。"""
+        """Stage 1: look up a known address (on Windows this uses the system cache; no advertising needed). The default implementation scans and matches."""
         for result in await self.scan(timeout):
             if result.address.lower() == address.lower():
                 return result
         return None
 
     async def connect_direct(self, address: str, timeout: float = 20.0) -> None:
-        """第 2 段：直接用地址建连接（不依赖缓存/广播）。默认实现复用 connect。"""
+        """Stage 2: connect directly by address (no cache/advertising needed). The default implementation reuses connect."""
         await self.connect(address, timeout)
 
     @abc.abstractmethod
@@ -93,10 +95,10 @@ class Transport(abc.ABC):
 
 
 class BleTransport(Transport):
-    """真实 BLE GATT 传输。
+    """Real BLE GATT transport.
 
-    特征解析顺序: 已知 UUID -> 按属性(notify/indicate、write)扫描全部特征。
-    两者都失败时抛出带完整特征表的 TransportError, 便于对着真机改 UUID。
+    Characteristic resolution order: known UUID -> scan all characteristics by property (notify/indicate, write).
+    If both fail, raise a TransportError with the full characteristic table, so the UUIDs can be fixed against the real device.
     """
 
     def __init__(self, write_with_response: bool = False,
@@ -104,7 +106,7 @@ class BleTransport(Transport):
                  write_uuid: str | None = None) -> None:
         super().__init__()
         self.write_with_response = write_with_response
-        # 留出显式覆盖口（排查其它固件时用）；默认 None = 自动发现
+        # An explicit override hook (for investigating other firmware); default None = auto-discover
         self.notify_uuid = notify_uuid
         self.write_uuid = write_uuid
         self._client: Any = None
@@ -114,7 +116,7 @@ class BleTransport(Transport):
         self._chars: list[str] = []
 
     def describe(self) -> str:
-        return "蓝牙模式"
+        return t("transport.ble_mode")
 
     @property
     def is_connected(self) -> bool:
@@ -124,10 +126,10 @@ class BleTransport(Transport):
     def char_summary(self) -> list[str]:
         return list(self._chars)
 
-    # ------------------------------------------------------------------ 扫描
+    # ------------------------------------------------------------------ scanning
     async def scan(self, timeout: float = 6.0) -> list[ScanResult]:
         if BleakScanner is None:
-            raise TransportError(f"bleak 不可用: {BLEAK_ERR}")
+            raise TransportError(t("transport.no_bleak", err=BLEAK_ERR))
         found = await BleakScanner.discover(timeout=timeout, return_adv=True)
         results: list[ScanResult] = []
         items = found.items() if isinstance(found, dict) else [(d.address, (d, None)) for d in found]
@@ -139,46 +141,46 @@ class BleTransport(Transport):
             rssi = getattr(adv, "rssi", None) if adv is not None else None
             uuids = list(getattr(adv, "service_uuids", []) or []) if adv is not None else []
             detail = ", ".join(uuids[:4])
-            results.append(ScanResult(address, name or "(未命名)", rssi, "ble", detail, device))
+            results.append(ScanResult(address, name or t("transport.unnamed"), rssi, "ble", detail, device))
             self._known[address] = device
         results.sort(key=lambda r: (r.rssi if r.rssi is not None else -999), reverse=True)
         return results
 
-    # ------------------------------------------------------------------ 连接
+    # ------------------------------------------------------------------ connecting
     async def connect(self, target: ScanResult | str | None = None,
                       timeout: float = 20.0) -> None:
         if BleakClient is None:
-            raise TransportError(f"bleak 不可用: {BLEAK_ERR}")
+            raise TransportError(t("transport.no_bleak", err=BLEAK_ERR))
         address = target.address if isinstance(target, ScanResult) else (target or "")
         if not address:
-            raise TransportError("未指定设备地址")
+            raise TransportError(t("transport.no_address"))
         await self._open_client(self._known.get(address, address), address, timeout)
 
     async def connect_direct(self, address: str, timeout: float = 20.0) -> None:
-        """第 2 段：直接用地址字符串建 BleakClient（真机实测：扫描扫不到也能连上）。"""
+        """Stage 2: create a BleakClient straight from the address string (measured: works even when scanning can't find it)."""
         if not address:
-            raise TransportError("未指定设备地址")
+            raise TransportError(t("transport.no_address"))
         await self._open_client(address, address, timeout)
 
     async def find_by_address(self, address: str, timeout: float = 10.0) -> ScanResult | None:
-        """第 1 段：BleakScanner.find_device_by_address（走系统缓存，不需要设备在广播）。"""
+        """Stage 1: BleakScanner.find_device_by_address (uses the system cache; the device need not be advertising)."""
         if BleakScanner is None:
-            raise TransportError(f"bleak 不可用: {BLEAK_ERR}")
+            raise TransportError(t("transport.no_bleak", err=BLEAK_ERR))
         try:
             device = await BleakScanner.find_device_by_address(address, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001  找不到时 bleak 会抛 DeviceNotFound
+        except Exception as exc:  # noqa: BLE001  bleak raises DeviceNotFound when it can't find it
             if "not found" in str(exc).lower() or "NotFound" in type(exc).__name__:
                 return None
-            raise TransportError(f"按地址查找失败: {exc}") from exc
+            raise TransportError(t("transport.lookup_failed", err=exc)) from exc
         if device is None:
             return None
         self._known[address] = device
-        return ScanResult(device.address, getattr(device, "name", None) or "(未命名)",
-                          None, "ble", "系统缓存地址", device)
+        return ScanResult(device.address, getattr(device, "name", None) or t("transport.unnamed"),
+                          None, "ble", t("transport.cached_address"), device)
 
     async def _open_client(self, target: Any, address: str, timeout: float) -> None:
-        # 兜底：上一次的残留（哪怕是半死客户端）必须先清掉，否则每失败一次就在
-        # Windows BLE 栈里多留一个僵尸连接，表现为「第一次能连，之后越连越连不上」。
+        # Safety net: any leftover from last time (even a half-dead client) must be cleaned up first; otherwise every
+        # failure leaves one more zombie connection in the Windows BLE stack: "connects the first time, then less and less".
         await self._cleanup()
         client = BleakClient(target, disconnected_callback=self._on_disconnected,
                              timeout=timeout)
@@ -187,17 +189,17 @@ class BleTransport(Transport):
             await client.connect()
             self._resolve_chars()
             await client.start_notify(self._notify_char, self._handle_notify)
-        except BaseException:      # noqa: BLE001  含 CancelledError：失败/取消都必须回滚
+        except BaseException:      # noqa: BLE001  includes CancelledError: failure and cancellation must both roll back
             await self._cleanup()
             raise
-        self._system(f"已连接 {address}, 通知特征 {self._notify_char.uuid}, "
-                     f"写特征 {self._write_char.uuid}")
+        self._system(t("transport.connected", address=address, notify=self._notify_char.uuid,
+                       write=self._write_char.uuid))
 
     def _resolve_chars(self) -> None:
-        """按属性挑特征：RX = 第一个带 notify/indicate，TX = 第一个带写。
+        """Pick characteristics by property: RX = first with notify/indicate, TX = first with write.
 
-        真机上 fff1 同时具备 notify 与 write-without-response，因此两者会选到同一个特征。
-        完全不依赖 UUID，也不因为 UUID 与 APK 字符串不一致而判失败。
+        On the real device fff1 has both notify and write-without-response, so both picks land on the same characteristic.
+        Completely independent of UUIDs, and never fails because a UUID differs from the APK strings.
         """
         collection = self._client.services
         chars = list(collection.characteristics.values())
@@ -208,17 +210,17 @@ class BleTransport(Transport):
             chars, ("notify", "indicate"))
         write = self._pick_uuid(chars, self.write_uuid) or self._pick_props(
             chars, ("write-without-response",)) or self._pick_props(chars, ("write",))
-        table = "\n".join(self._chars) or "(未发现特征)"
+        table = "\n".join(self._chars) or t("transport.no_chars")
         if notify is None:
-            raise TransportError(f"未发现任何 notify/indicate 特征。设备特征表:\n{table}")
+            raise TransportError(t("transport.no_notify_char", table=table))
         if write is None:
-            raise TransportError(f"未发现任何 write 特征。设备特征表:\n{table}")
+            raise TransportError(t("transport.no_write_char", table=table))
         if len(notify.properties or []) and "write-without-response" in (
                 getattr(notify, "properties", []) or []):
             self.write_with_response = False
         self._notify_char, self._write_char = notify, write
-        self._system(f"特征选择: RX={notify.uuid} TX={write.uuid} "
-                     f"(write_with_response={self.write_with_response})")
+        self._system(t("transport.chars_selected", rx=notify.uuid, tx=write.uuid,
+                       wwr=self.write_with_response))
 
     @staticmethod
     def _pick_uuid(chars, uuid: str | None):
@@ -243,10 +245,10 @@ class BleTransport(Transport):
         await self._cleanup()
 
     async def _cleanup(self) -> None:
-        """统一收尾：stop_notify → disconnect → 三处引用置 None。
+        """Common teardown: stop_notify -> disconnect -> set the three references to None.
 
-        引用先置 None 再 await：await 期间用户再点「连接」也不会复用到正在拆的旧对象。
-        每一段的失败都不阻断后面 —— 收尾本身失败不能变成新的泄漏。
+        References are cleared before awaiting: if the user clicks "Connect" during the await, the old object being torn down is never reused.
+        A failure in one step never blocks the next; teardown failing must not become a new leak.
         """
         client, notify = self._client, self._notify_char
         self._clear_refs()
@@ -256,15 +258,15 @@ class BleTransport(Transport):
             if notify is not None and client.is_connected:
                 await client.stop_notify(notify)
         except Exception as exc:  # noqa: BLE001
-            self._system(f"停止通知时异常(已忽略): {exc}")
+            self._system(t("transport.stop_notify_error", err=exc))
         try:
             if client.is_connected:
                 await client.disconnect()
         except Exception as exc:  # noqa: BLE001
-            self._system(f"断开时异常(已忽略): {exc}")
+            self._system(t("transport.disconnect_error", err=exc))
 
     def _clear_refs(self) -> None:
-        """只清引用（同步版本）：bleak 的断链回调是同步的，那里不能 await。"""
+        """Only clear the references (synchronous version): bleak's disconnect callback is synchronous and cannot await."""
         self._client = None
         self._notify_char = None
         self._write_char = None
@@ -272,23 +274,23 @@ class BleTransport(Transport):
 
     async def write(self, data: bytes) -> None:
         if not self.is_connected:
-            raise TransportError("未连接")
+            raise TransportError(t("transport.not_connected"))
         await self._client.write_gatt_char(self._write_char, bytes(data),
                                           response=self.write_with_response)
 
-    # ------------------------------------------------------------------ 回调
+    # ------------------------------------------------------------------ callbacks
     def _handle_notify(self, _char: Any, payload: bytearray) -> None:
         cb = self.on_data
         if cb is not None:
             cb(bytes(payload))
 
     def _on_disconnected(self, _client: Any) -> None:
-        # 走同一套清理（同步版本）：旧客户端已经掉了，引用绝不能留着
+        # Same cleanup path (synchronous version): the old client is already gone, so the references must not linger
         self._clear_refs()
-        self._system("链路已断开")
+        self._system(t("transport.link_lost"))
         cb = self.on_disconnect
         if cb is not None:
-            cb("链路已断开")
+            cb(t("transport.link_lost"))
 
     def _system(self, text: str) -> None:
         cb = self.on_system
@@ -297,13 +299,13 @@ class BleTransport(Transport):
 
 
 class AsyncRunner:
-    """把 asyncio 事件循环放到独立守护线程, 供 Tk 主线程提交协程并轮询结果。"""
+    """Runs the asyncio event loop in its own daemon thread, so the Tk main thread can submit coroutines and poll results."""
 
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
         self._thread: threading.Thread | None = None
         self._started = False
-        self._futures: set[concurrent.futures.Future] = set()   # 在途提交，stop 时统一结算
+        self._futures: set[concurrent.futures.Future] = set()   # in-flight submissions, settled together on stop
 
     def start(self) -> None:
         if self._started:
@@ -317,10 +319,10 @@ class AsyncRunner:
         self.loop.run_forever()
 
     def submit(self, fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
-        """fn 是 async 可调用对象; 协程在 IO 线程内创建, 避免跨线程持有协程。"""
+        """fn is an async callable; the coroutine is created inside the IO thread, so no coroutine is held across threads."""
         fut: concurrent.futures.Future = concurrent.futures.Future()
         if not self._started:
-            raise RuntimeError("AsyncRunner 未启动")
+            raise RuntimeError("AsyncRunner is not running")
 
         def _create() -> None:
             if fut.cancelled():
@@ -350,15 +352,15 @@ class AsyncRunner:
         return fut
 
     def call_soon(self, fn: Callable[..., Any], *args: Any) -> None:
-        """在 IO 线程里安排一次同步调用（UI 线程用，比如唤醒轮询）。"""
+        """Schedule a synchronous call in the IO thread (used by the UI thread, e.g. to wake up polling)."""
         if self._started:
             self.loop.call_soon_threadsafe(fn, *args)
 
     def stop(self, timeout: float = 3.0) -> None:
-        """停 IO 线程：取消未完成 task -> 停 loop -> join（带 is_alive 检查）。
+        """Stop the IO thread: cancel unfinished tasks -> stop the loop -> join (with an is_alive check).
 
-        关窗后线程绝不能悬挂；重复调用安全。join 超时的线程会留回 self._thread，
-        允许下一次 stop 重试（而不是丢掉引用让它变成看不见的僵尸线程）。
+        After the window closes the thread must never hang; calling it twice is safe. A thread whose join timed out is put back into
+        self._thread, so the next stop can retry (instead of dropping the reference and leaving an invisible zombie thread).
         """
         was_started, self._started = self._started, False
         thread, self._thread = self._thread, None
@@ -374,14 +376,14 @@ class AsyncRunner:
             thread.join(timeout=timeout)
             if thread.is_alive():
                 self._thread = thread
-        # 结算还在途的 future：界面侧 _watch 靠 fut.done() 收尾，留一个永远不结算的
-        # future 等于留一个关窗也醒不来的等待。
+        # Settle futures still in flight: the UI-side _watch finishes via fut.done(); leaving a future that never settles
+        # would leave a wait that never wakes up, even after the window closes.
         for fut in list(self._futures):
             if not fut.done():
                 fut.cancel()
         self._futures.clear()
 
     def _cancel_pending(self) -> None:
-        """（在 IO 线程里跑）取消所有未完成 task，别把悬挂协程留给进程退出。"""
+        """(Runs in the IO thread) cancel all unfinished tasks; don't leave hanging coroutines for process exit."""
         for task in asyncio.all_tasks(self.loop):
             task.cancel()

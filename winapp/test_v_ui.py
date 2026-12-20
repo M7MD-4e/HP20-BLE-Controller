@@ -1,4 +1,4 @@
-"""V 阶段：用户 8 条 UI 问题/改进（不加热归一化、目标曲线、时间轴、重置默认值、导出图表）。"""
+"""Phase V: the user's 8 UI issues/improvements (not-heating normalisation, target curve, time axis, reset to defaults, chart export)."""
 import os
 import tempfile
 import time
@@ -22,13 +22,13 @@ def sample(ts=0.0, temp=25, target=200, power=0, mode=2, heating=True):
                         mode=mode, heating=heating)
 
 
-# ------------------------------------------------------------------ 1 不加热判据
+# ------------------------------------------------------------------ 1 the "not heating" rule
 class TestIsHeating(unittest.TestCase):
     def test_idle_setting_main_are_not_heating(self):
         for mode in (hc.MODE_IDLE, hc.MODE_SETTING, hc.MODE_MAIN):
-            st = status(mode=mode, state=0x02)          # 设备在待机界面也报 0x02
+            st = status(mode=mode, state=0x02)          # the device reports 0x02 even in the standby screen
             self.assertFalse(hc.is_heating(st), mode)
-            self.assertEqual(st.output_state_text, "待机", mode)
+            self.assertEqual(st.output_state_text, "Standby", mode)
 
     def test_heating_modes(self):
         for mode in (hc.MODE_REFLOW, hc.MODE_HEATING, hc.MODE_REPAIR):
@@ -37,31 +37,31 @@ class TestIsHeating(unittest.TestCase):
     def test_state_byte_zero_means_not_heating(self):
         st = status(mode=hc.MODE_HEATING, state=0x00)
         self.assertFalse(hc.is_heating(st))
-        self.assertEqual(st.output_state_text, "待机")
+        self.assertEqual(st.output_state_text, "Standby")
 
     def test_none_is_not_heating(self):
         self.assertFalse(hc.is_heating(None))
         self.assertEqual(hc.effective_power(None), 0)
 
     def test_state_text_per_mode(self):
-        self.assertEqual(status(mode=hc.MODE_HEATING).output_state_text, "加热模式运行中")
-        self.assertEqual(status(mode=hc.MODE_REFLOW).output_state_text, "回流焊运行中")
-        self.assertEqual(status(mode=hc.MODE_REPAIR).output_state_text, "维修模式运行中")
+        self.assertEqual(status(mode=hc.MODE_HEATING).output_state_text, "Heating running")
+        self.assertEqual(status(mode=hc.MODE_REFLOW).output_state_text, "Reflow running")
+        self.assertEqual(status(mode=hc.MODE_REPAIR).output_state_text, "Repair running")
 
     def test_raw_byte_kept_for_diagnostics(self):
         st = status(mode=hc.MODE_IDLE, state=0x02)
-        self.assertEqual(st.output_state_raw, 0x02)          # 诊断页仍看原值
-        self.assertEqual(st.output_state_text, "待机")        # 主界面归一化
+        self.assertEqual(st.output_state_raw, 0x02)          # the diagnostics page still sees the raw value
+        self.assertEqual(st.output_state_text, "Standby")    # normalised on the main screen
 
 
-# ------------------------------------------------------------------ 2 不加热功率为 0
+# ------------------------------------------------------------------ 2 power is 0 when not heating
 class TestEffectivePower(unittest.TestCase):
     def test_standby_residual_power_becomes_zero(self):
         st = status(mode=hc.MODE_IDLE, supply=140, output=45)
-        self.assertEqual(st.output_power_w, 45)              # 原始值不动
+        self.assertEqual(st.output_power_w, 45)              # raw value untouched
         self.assertEqual(st.effective_power_w, 0)
         self.assertEqual(st.power_percent, 0.0)
-        self.assertEqual(st.power_text, "0W（0.0%）")
+        self.assertEqual(st.power_text, "0W (0.0%)")
         self.assertEqual(hc.bar_power_percent(st), 0.0)
 
     def test_heating_keeps_raw_power(self):
@@ -79,26 +79,26 @@ class TestEffectivePower(unittest.TestCase):
         with open(path, encoding="utf-8-sig", newline="") as fh:
             rows = list(_csv.reader(fh))
         row = dict(zip(rows[0], rows[1]))
-        self.assertEqual(row["输出功率(W)"], "0")
-        self.assertEqual(row["功率占比(%)"], "0.0")
-        self.assertEqual(row["输出状态"], "待机")
+        self.assertEqual(row["Output power (W)"], "0")
+        self.assertEqual(row["Power share (%)"], "0.0")
+        self.assertEqual(row["Output state"], "Standby")
 
     def test_target_curve_and_tooltip(self):
         st = status(mode=hc.MODE_IDLE, output=45)
         smp = chart.Sample(ts=0.0, temp=st.current_temp, target=st.target_temp,
                            power=st.effective_power_w, w2=st.w2,
                            mode=st.effective_mode, heating=st.is_heating)
-        self.assertEqual(dict(chart.readout_rows(smp))["当前功率"], "0 W")
+        self.assertEqual(dict(chart.readout_rows(smp))["Current power"], "0 W")
 
 
-# ------------------------------------------------------------------ 4 目标曲线
+# ------------------------------------------------------------------ 4 target curve
 class TestTargetCurveHidden(unittest.TestCase):
     def test_not_heating_excludes_target_from_range(self):
         samples = [sample(temp=25, target=300, heating=False),
                    sample(ts=5, temp=26, target=300, heating=False)]
         axes = chart.dual_axis(samples)
         self.assertEqual(axes.targets, [None, None])
-        self.assertLessEqual(axes.temp_hi, 40, "待机时目标 300℃ 不该把量程拉大")
+        self.assertLessEqual(axes.temp_hi, 40, "a 300℃ target in standby must not stretch the scale")
 
     def test_heating_includes_target(self):
         samples = [sample(temp=25, target=300, heating=True),
@@ -113,7 +113,7 @@ class TestTargetCurveHidden(unittest.TestCase):
         self.assertEqual(axes.targets[1], 200.0)
 
 
-# ------------------------------------------------------------------ 7 时间轴
+# ------------------------------------------------------------------ 7 time axis
 class TestTimeAxis(unittest.TestCase):
     def lay(self):
         return chart.layout(600, 300)
@@ -152,18 +152,18 @@ class TestTimeAxis(unittest.TestCase):
         self.assertAlmostEqual(chart.x_time(200.0, 100.0, 200.0, lay), lay.right)
         self.assertAlmostEqual(chart.x_time(150.0, 100.0, 200.0, lay),
                                lay.left + lay.plot_w / 2)
-        self.assertAlmostEqual(chart.x_time(50.0, 100.0, 200.0, lay), lay.left)   # 越界夹紧
+        self.assertAlmostEqual(chart.x_time(50.0, 100.0, 200.0, lay), lay.left)   # clamped when out of range
 
-    # ---- V2 补丁：刻度数量自适应 + 标签严格递增不重复
+    # ---- V2 patch: adaptive tick count + labels strictly increasing with no repeats
     @staticmethod
     def _assert_strictly_increasing(test, ticks):
         labels = [label for _frac, label in ticks]
-        test.assertEqual(len(labels), len(set(labels)), f"刻度标签重复: {labels}")
+        test.assertEqual(len(labels), len(set(labels)), f"repeated tick labels: {labels}")
         for a, b in zip(ticks, ticks[1:]):
-            test.assertLess(a[0], b[0], f"刻度位置没递增: {ticks}")
+            test.assertLess(a[0], b[0], f"tick positions not increasing: {ticks}")
 
     def test_three_second_span_has_no_duplicate_labels(self):
-        """3 秒跨度、20 个样本：以前固定 5 个刻度会撞出两个 28:46。"""
+        """3-second span, 20 samples: the old fixed 5 ticks produced two 28:46 labels."""
         base = 1_700_000_000.0
         samples = [sample(ts=base + i * 3.0 / 19) for i in range(20)]
         ticks = chart.time_ticks(samples)
@@ -189,7 +189,7 @@ class TestTimeAxis(unittest.TestCase):
 
     def test_identical_timestamps_degenerate_without_crash(self):
         ticks = chart.time_ticks([sample(ts=5.0), sample(ts=5.0)])
-        self.assertLessEqual(len(ticks), 2, ticks)      # 保持 --:-- 行为（返回空）
+        self.assertLessEqual(len(ticks), 2, ticks)      # keep the --:-- behaviour (returns empty)
         self.assertEqual(ticks, [])
 
     def test_hit_time_picks_nearest_sample(self):
@@ -201,7 +201,7 @@ class TestTimeAxis(unittest.TestCase):
         self.assertIsNone(chart.hit_time(lay.left - 50, lay, samples))
 
 
-# ------------------------------------------------------------------ 6 重置默认参数
+# ------------------------------------------------------------------ 6 reset to defaults
 class TestDefaultsAndReset(unittest.TestCase):
     MANUAL_REFLOW = (150, 120, 180, 90, 260, 60, 80, 300)
     MANUAL_REPAIR = (100, 120, 80, 120, 80, 120, 260, 120)
@@ -224,31 +224,31 @@ class TestDefaultsAndReset(unittest.TestCase):
         async def read():
             return readback
 
-        app = app_mod.Hp20App.__new__(app_mod.Hp20App)     # 只借方法，不建窗口
-        return app._reset_and_verify(hc.REFLOW_DEFAULTS, hc.REFLOW_FIELDS, write, read, "回流参数")
+        app = app_mod.Hp20App.__new__(app_mod.Hp20App)     # borrow the method only, no window
+        return app._reset_and_verify(hc.REFLOW_DEFAULTS, hc.REFLOW_FIELDS, write, read, "reflow parameters")
 
     def test_reset_writes_and_confirms(self):
         written = []
         import asyncio
         msg = asyncio.run(self._job(written, list(hc.REFLOW_DEFAULTS)))
-        self.assertEqual(written, [list(self.MANUAL_REFLOW)], "发出的 8 个值必须是手册出厂值")
-        self.assertIn("已重置并读回确认", msg)
+        self.assertEqual(written, [list(self.MANUAL_REFLOW)], "the 8 values sent must be the manual's factory values")
+        self.assertIn("reset and confirmed by read-back", msg)
 
     def test_reset_reports_mismatch(self):
         import asyncio
         bad = list(hc.REFLOW_DEFAULTS)
         bad[0] = 999
         msg = asyncio.run(self._job([], bad))
-        self.assertIn("读回不一致", msg)
+        self.assertIn("read-back doesn't match", msg)
         self.assertIn("999", msg)
 
     def test_reset_reports_readback_failure(self):
         import asyncio
         msg = asyncio.run(self._job([], None))
-        self.assertIn("读回失败", msg)
+        self.assertIn("reading it back failed", msg)
 
 
-# ------------------------------------------------------------------ 8 导出图表
+# ------------------------------------------------------------------ 8 chart export
 class TestChartExport(unittest.TestCase):
     def samples(self):
         return [sample(ts=1000 + i * 5, temp=25 + i, target=60, power=(i * 3 if i > 2 else 0),
@@ -268,21 +268,21 @@ class TestChartExport(unittest.TestCase):
         self.assertGreaterEqual(w, int(chart_export.BASE_W * 2))
         self.assertGreaterEqual(h, int(chart_export.BASE_H * 2))
 
-    # ---- V3 补丁：导出图四边不能被裁
+    # ---- V3 patch: the exported image must not be cropped on any side
     @staticmethod
     def _open(path):
         from PIL import Image
         return Image.open(path).convert("RGB")
 
     def _assert_clean_edges(self, path):
-        """最外 8 行/列必须全是背景色 —— 有非白像素就说明文字被画布边缘切了。"""
+        """The outer 8 rows/columns must all be background colour: a non-white pixel means text was cut by the canvas edge."""
         img = self._open(path)
         w, h = img.size
         for name, box in (("bottom", (0, h - 8, w, h)), ("top", (0, 0, w, 8)),
                           ("right", (w - 8, 0, w, h)), ("left", (0, 0, 8, h))):
             colors = img.crop(box).getcolors(1 << 24) or []
-            self.assertEqual(len(colors), 1, f"{name} 边缘被裁: {colors[:5]}")
-            self.assertEqual(colors[0][1], (255, 255, 255), f"{name} 边缘不是白色")
+            self.assertEqual(len(colors), 1, f"{name} edge cropped: {colors[:5]}")
+            self.assertEqual(colors[0][1], (255, 255, 255), f"{name} edge is not white")
 
     def _samples_span(self, span, n=9):
         base = 1_700_000_000.0
@@ -302,7 +302,7 @@ class TestChartExport(unittest.TestCase):
         self._assert_clean_edges(path)
 
     def test_plot_rect_keeps_room_for_labels(self):
-        """绘图区四边都要留出放文字的空间（2x 画布：左/右/下 >=70、上 >=60）。"""
+        """The plot area must leave room for text on every side (2x canvas: left/right/bottom >=70, top >=60)."""
         lay = chart_export.export_layout(1800, 600)
         self.assertGreaterEqual(lay.left, 70)
         self.assertGreaterEqual(1800 - lay.right, 70)
@@ -321,14 +321,14 @@ class TestChartExport(unittest.TestCase):
         path = os.path.join(tempfile.mkdtemp(), "empty.png")
         ok, msg = chart_export.save_chart(path, [])
         self.assertFalse(ok)
-        self.assertIn("没有数据", msg)
+        self.assertIn("No data", msg)
         self.assertFalse(os.path.exists(path))
 
     def test_bad_path_reports_failure(self):
         ok, msg = chart_export.save_chart(
             os.path.join(tempfile.mkdtemp(), "no_such_dir", "x.png"), self.samples())
         self.assertFalse(ok)
-        self.assertIn("保存图表失败", msg)
+        self.assertIn("Failed to save chart", msg)
 
     def test_pillow_missing_falls_back_to_svg(self):
         saved = chart_export.Image
@@ -343,14 +343,14 @@ class TestChartExport(unittest.TestCase):
             chart_export.Image = saved
 
 
-# ------------------------------------------------------------------ GUI 级（1/2/3/5/8）
+# ------------------------------------------------------------------ GUI level (1/2/3/5/8)
 def _app_or_skip(test):
     import tkinter as tk
     import atk_hp20 as app_mod
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
     original = app_mod.should_auto_connect
@@ -384,12 +384,12 @@ class TestGuiNormalization(GuiCase):
         self.root.update()
         self.app._redraw_chart()
         self.root.update()
-        self.assertIn("当前功率 0W", self.app.diag_var.get())
+        self.assertIn("Power 0W", self.app.diag_var.get())
         self.assertEqual(self.app._power_pct, 0.0)
         fills = [self.app.chart.itemcget(i, "fill") for i in self.app.chart.find_all()
                  if self.app.chart.type(i) == "line"]
         self.assertEqual(fills.count(self.app_mod.COLOR_TARGET), 0,
-                         "待机时不该画目标温度曲线")
+                         "the target curve must not be drawn in standby")
 
     def test_heating_draws_target_curve(self):
         heating = status(mode=hc.MODE_HEATING, output=45, target=60)
@@ -401,15 +401,15 @@ class TestGuiNormalization(GuiCase):
         fills = [self.app.chart.itemcget(i, "fill") for i in self.app.chart.find_all()
                  if self.app.chart.type(i) == "line"]
         self.assertGreater(fills.count(self.app_mod.COLOR_TARGET), 0,
-                           "加热时应画出目标温度曲线")
+                           "the target curve must be drawn while heating")
 
     def test_timer_label_follows_mode_on_three_pages(self):
         self.app._on_status(status(mode=hc.MODE_IDLE, w2=1280))
-        self.assertIn("休眠倒计时", self.app.reflow_var.get())
-        self.assertIn("休眠倒计时", self.app.repair_state_var.get())
+        self.assertIn("Sleep countdown", self.app.reflow_var.get())
+        self.assertIn("Sleep countdown", self.app.repair_state_var.get())
         self.app._on_status(status(mode=hc.MODE_HEATING, w2=1280))
-        self.assertIn("加热时间", self.app.reflow_var.get())
-        self.assertIn("加热时间", self.app.repair_state_var.get())
+        self.assertIn("Heating time", self.app.reflow_var.get())
+        self.assertIn("Heating time", self.app.repair_state_var.get())
 
 
 class TestStartHeatingWarning(GuiCase):
@@ -417,32 +417,32 @@ class TestStartHeatingWarning(GuiCase):
         self.app.device.status = status(mode=hc.MODE_IDLE)
         self.app._on_heating_sent(True)
         tip = self.app.tip_var.get()
-        self.assertIn("已下发到设备", tip)
-        self.assertIn("可能不会开始加热", tip)
+        self.assertIn("Sent to the device", tip)
+        self.assertIn("may not start heating", tip)
         self.assertEqual(str(self.app.tip_label.cget("foreground")), "#a05a00")
 
     def test_heating_reports_success_and_resets_colour(self):
         self.app.device.status = status(mode=hc.MODE_HEATING)
         self.app._on_heating_sent(True)
-        self.assertEqual(self.app.tip_var.get(), "开始加热: 成功")
+        self.assertEqual(self.app.tip_var.get(), "Start heating: OK")
         self.assertEqual(str(self.app.tip_label.cget("foreground")), "#555")
 
     def test_failure_is_reported(self):
         self.app._on_heating_sent(False)
-        self.assertIn("失败", self.app.tip_var.get())
+        self.assertIn("failed", self.app.tip_var.get())
 
     def test_normal_tip_clears_warning_colour(self):
         self.app.device.status = status(mode=hc.MODE_IDLE)
         self.app._on_heating_sent(True)
-        self.app.tip_var.set("普通提示")
+        self.app.tip_var.set("Ordinary hint")
         self.assertEqual(str(self.app.tip_label.cget("foreground")), "#555")
 
 
 class TestSaveChartButton(GuiCase):
     def test_no_data_warns_without_dialog(self):
         self.app.samples.clear()
-        self.app._on_save_chart()          # 没有数据时不该弹对话框
-        self.assertIn("没有数据可保存", self.app.tip_var.get())
+        self.app._on_save_chart()          # with no data no dialog may open
+        self.assertIn("No data to save", self.app.tip_var.get())
 
     def test_saves_when_data_present(self):
         for _ in range(4):
@@ -453,9 +453,9 @@ class TestSaveChartButton(GuiCase):
         try:
             self.app._on_save_chart()
         finally:
-            self.app_mod.filedialog.asksaveasfilename = original     # 恢复原函数，别污染别的用例
+            self.app_mod.filedialog.asksaveasfilename = original     # restore the original, don't leak into other tests
         self.assertTrue(os.path.exists(path))
-        self.assertIn("已保存 PNG", self.app.tip_var.get())
+        self.assertIn("Saved PNG", self.app.tip_var.get())
 
 
 if __name__ == "__main__":

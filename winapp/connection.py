@@ -1,11 +1,11 @@
-"""连接/重连状态机：扫描 → 连接 → 握手，失败退避重试；断线后台自动重连。
+"""Connect/reconnect state machine: scan -> connect -> handshake, back off and retry on failure; reconnect automatically in the background after a drop.
 
-真机实测（2026-10-17）：设备会被手机 APP 占用/休眠，连不上或中途 Not connected，
-且一段时间完全扫不到。因此：
-  - 每次尝试都**重新扫描**拿新的 BLEDevice（不重用旧对象）；
-  - 退避 1/2/4/8 s，最多重试 RECONNECT_MAX_ATTEMPTS 次；
-  - 扫不到时给出可操作文案，而不是一行日志；
-  - 断线后自动重连，成功后重新握手识别并恢复轮询。
+Measured on the real device (2026-10-17): the device can be held by the phone APP or asleep, fail to connect or drop with
+"Not connected" midway, and for a while not show up in scans at all. Therefore:
+  - Every attempt **scans again** to get a fresh BLEDevice (old objects are never reused);
+  - Back off 1/2/4/8 s, retrying at most RECONNECT_MAX_ATTEMPTS times;
+  - When nothing is found, give actionable text instead of a single log line;
+  - Reconnect automatically after a drop; after success, handshake/identify again and resume polling.
 """
 from __future__ import annotations
 
@@ -16,9 +16,10 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 import hp20_commands as hc
+from i18n import t
 from transport import ScanResult
 
-# 事件种类
+# event kinds
 EVT_STAGE = "stage"
 EVT_SCAN = "scan"
 EVT_CONNECT_OK = "connect_ok"
@@ -30,22 +31,23 @@ EVT_NOT_FOUND = "not_found"
 EVT_GIVE_UP = "give_up"
 EVT_CANCELLED = "cancelled"
 
-NOT_BROADCAST_HINT = ("设备未广播：可能正被手机 APP 占用，或已进入休眠/断开电源。"
-                      "请先关闭手机 APP / 唤醒设备，再点「重新扫描并连接」。")
 
-# 总连接预算：三段式 + 退避全跑满能到 90s+（真机实测一次 94.5s），用户只能干等。
-# 超预算就停手并给可操作提示，不闷头重试。
+def not_broadcast_hint() -> str:
+    """Actionable hint shown when the device can't be found (current language)."""
+    return t("conn.not_broadcast")
+
+
+# Total connection budget: three stages + full backoff can reach 90s+ (one real-device run took 94.5s) while the user just waits.
+# When over budget, stop and give an actionable hint instead of silently retrying (text: i18n key conn.budget_hint).
 DEFAULT_TOTAL_BUDGET_S = 45.0
-BUDGET_HINT = ("设备未响应：可能正被手机 APP 占用，请关闭手机蓝牙后重试。"
-               "（本次已用 {elapsed:.0f}s，超过 {budget:g}s 预算，已停止重试）")
 
-# 无 --address / --name 时的自动选择：只有**唯一**候选才算无歧义。
-# 以前是无条件 found[0]（RSSI 最强的任意 BLE 设备）—— 连错设备也报绿灯（P0）。
+# Automatic choice without --address / --name: only a **single** candidate counts as unambiguous.
+# It used to take found[0] unconditionally (the strongest-RSSI BLE device of any kind), so even the wrong device got a green light (P0).
 MAX_AUTO_CANDIDATES = 1
 
 
 def pick_unique_candidate(found) -> ScanResult | None:
-    """扫描结果里只有唯一候选时返回它，否则 None（把候选交给用户自己选）。"""
+    """Return the candidate if the scan has exactly one, otherwise None (leave the choice to the user)."""
     results = list(found or [])
     if len(results) == MAX_AUTO_CANDIDATES:
         return results[0]
@@ -75,9 +77,9 @@ class ConnectEvent:
 
 
 class ConnectionManager:
-    """把「扫描-连接-握手」与「断线重连」收在一处，只管连不连得上。
+    """Keeps "scan-connect-handshake" and "reconnect after a drop" in one place; only cares whether we get connected.
 
-    真正的数据收发仍在 Hp20Device；本类只调用 transport.connect / device.open。
+    Actual data exchange is still in Hp20Device; this class only calls transport.connect / device.open.
     """
 
     def __init__(self, transport, device, *, address: str | None = None,
@@ -97,7 +99,7 @@ class ConnectionManager:
         self.find_timeout = find_timeout
         self.connect_timeout = connect_timeout
         self.last_address: str | None = address
-        self.stage_log: list[tuple[str, bool]] = []     # 便于测试断言三段式顺序
+        self.stage_log: list[tuple[str, bool]] = []     # lets tests assert the order of the three stages
         self.max_retries = max(1, int(max_retries))
         self.backoff = tuple(backoff) or (1.0,)
         self._sleep = sleep or asyncio.sleep
@@ -108,11 +110,11 @@ class ConnectionManager:
         self.attempt = 0
         self.total_attempts = 0
         self.last_error = ""
-        self.delays: list[float] = []      # 便于测试断言退避序列
+        self.delays: list[float] = []      # lets tests assert the backoff sequence
         self.total_budget = max(0.05, float(total_budget))
         self._clock = clock
         self.started_at: float | None = None
-        self.stage_text = ""               # 当前段，界面显示「②直接连接 … 12s」
+        self.stage_text = ""               # current stage; the UI shows "② Direct connect … 12s"
         self.budget_exhausted = False
         self._preferred: ScanResult | None = None
         self._task: asyncio.Task | None = None
@@ -120,24 +122,24 @@ class ConnectionManager:
         self._cancel_requested = False
         self.device.on_disconnect = self._on_down
 
-    # ---------------------------------------------------------------- 状态
+    # ---------------------------------------------------------------- state
     @property
     def connected(self) -> bool:
         return self.state == STATE_CONNECTED and self.transport.is_connected
 
     def state_text(self) -> str:
         if self.state == STATE_CONNECTED:
-            return "已连接"
+            return t("conn.connected")
         if self.state == STATE_RECONNECTING:
-            return f"重连中(第 {self.attempt}/{self.max_retries} 次)"
+            return t("conn.reconnecting", n=self.attempt, total=self.max_retries)
         if self.state == STATE_CONNECTING:
-            return f"连接中(第 {self.attempt}/{self.max_retries} 次)"
+            return t("conn.connecting", n=self.attempt, total=self.max_retries)
         if self.state == STATE_FAILED:
-            return "连接失败"
-        return "未连接"
+            return t("conn.failed")
+        return t("conn.idle")
 
     def elapsed(self) -> float:
-        """本次连接已用秒数（界面每秒刷新用）。"""
+        """Seconds spent on this connection so far (refreshed every second by the UI)."""
         if self.started_at is None:
             return 0.0
         return max(0.0, self._clock() - self.started_at)
@@ -148,20 +150,20 @@ class ConnectionManager:
         return max(0.0, self.total_budget - self.elapsed())
 
     def progress_text(self) -> str:
-        """给界面看的进度，例如「②直接连接 … 12s」。"""
+        """Progress for the UI, e.g. "② Direct connect … 12s"."""
         if not self.stage_text:
             return self.state_text()
         return f"{self.stage_text} … {self.elapsed():.0f}s"
 
     def _budget_hint(self) -> str:
-        return BUDGET_HINT.format(elapsed=self.elapsed(), budget=self.total_budget)
+        return t("conn.budget_hint", elapsed=f"{self.elapsed():.0f}", budget=f"{self.total_budget:g}")
 
     def recent(self, limit: int = 20) -> list[ConnectEvent]:
         return list(self.events)[-limit:]
 
-    # ---------------------------------------------------------------- 对外
+    # ---------------------------------------------------------------- public API
     async def connect(self, preferred: ScanResult | None = None) -> bool:
-        """首次连接，含退避重试。用户取消时返回 False（不抛异常，界面照常收尾）。"""
+        """First connection, with backoff retries. Returns False if the user cancels (no exception; the UI finishes normally)."""
         self._closing = False
         self._cancel_requested = False
         self._preferred = preferred
@@ -170,26 +172,26 @@ class ConnectionManager:
         self.budget_exhausted = False
         self.stage_text = ""
         task = asyncio.current_task()
-        self._task = task          # cancel() 靠它中断「正在等待的那一段」
+        self._task = task          # cancel() uses it to interrupt "the stage currently waiting"
         ok = False
         try:
-            # 硬超时：任何一段卡住都不会拖过总预算
+            # hard timeout: no stage can get stuck past the total budget
             ok = await asyncio.wait_for(self._attempt_loop(is_reconnect=False),
                                        timeout=self.total_budget)
         except asyncio.TimeoutError:
             ok = await self._stop_on_budget()
         except asyncio.CancelledError:
-            ok = False             # 用户点了「取消连接」：下面统一收尾
+            ok = False             # the user clicked "Cancel connect": common cleanup below
         finally:
             if self._task is task:
                 self._task = None
         if self._cancel_requested:
-            await self._abort("连接")
+            await self._abort(t("conn.what_connect"))
             return False
         return ok
 
     async def disconnect(self) -> None:
-        """用户主动断开：关闭自动重连并清理两边。"""
+        """User-initiated disconnect: turn off automatic reconnect and clean up both sides."""
         self._closing = True
         self.cancel()
         await self.device.close()
@@ -199,13 +201,13 @@ class ConnectionManager:
             pass
         self.state = STATE_IDLE
         self.attempt = 0
-        self._emit(EVT_DISCONNECTED, "用户主动断开")
+        self._emit(EVT_DISCONNECTED, t("conn.user_disconnect"))
 
     def cancel(self) -> None:
-        """取消当前连接/重连尝试。
+        """Cancel the current connect/reconnect attempt.
 
-        置 _closing：取消之后**绝不能再自动重连**（那是断线路径的行为）。
-        真正的中断由 task.cancel() 完成，能打断正在等待的某一段（①查找 / ②直连 / ③扫描）。
+        Sets _closing: after a cancel there must **never be an automatic reconnect** (that is the drop path's behaviour).
+        The actual interruption is task.cancel(), which can break into whichever stage is waiting (① lookup / ② direct / ③ scan).
         """
         self._cancel_requested = True
         self._closing = True
@@ -214,12 +216,12 @@ class ConnectionManager:
             task.cancel()
 
     async def abort(self) -> None:
-        """取消并收尾（界面线程的「取消连接」走这里：取消 + 释放链路 + 状态回未连接）。"""
+        """Cancel and clean up (the UI thread's "Cancel connect" comes here: cancel + release the link + state back to not connected)."""
         self.cancel()
-        await self._abort("连接")
+        await self._abort(t("conn.what_connect"))
 
     async def _abort(self, label: str) -> None:
-        """释放链路、状态收回「未连接」，并给出一句带耗时的提示。"""
+        """Release the link, set the state back to "not connected", and give a one-line hint with the elapsed time."""
         self._closing = True
         self.stage_text = ""
         try:
@@ -228,13 +230,13 @@ class ConnectionManager:
             pass
         self.state = STATE_IDLE
         self.attempt = 0
-        self._emit(EVT_CANCELLED, f"已取消{label}（耗时 {self.elapsed():.1f}s）")
+        self._emit(EVT_CANCELLED, t("conn.cancelled", what=label, secs=f"{self.elapsed():.1f}"))
 
-    # ---------------------------------------------------------------- 重连
+    # ---------------------------------------------------------------- reconnecting
     def _on_down(self, reason: str) -> None:
         if self._closing or not self.auto_reconnect:
             return
-        self._emit(EVT_DISCONNECTED, reason or "链路断开")
+        self._emit(EVT_DISCONNECTED, reason or t("conn.link_down"))
         if self._task is not None and not self._task.done():
             return
         self.state = STATE_RECONNECTING
@@ -249,7 +251,7 @@ class ConnectionManager:
 
     async def _reconnect(self) -> None:
         try:
-            await self.device.close()          # 停轮询、清在途
+            await self.device.close()          # stop polling, clear in-flight state
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -264,14 +266,14 @@ class ConnectionManager:
         except asyncio.CancelledError:
             ok = False
         if self._cancel_requested:
-            await self._abort("重连")
+            await self._abort(t("conn.what_reconnect"))
             return
         if not ok:
             self.state = STATE_FAILED
 
-    # ---------------------------------------------------------------- 主循环
+    # ---------------------------------------------------------------- main loop
     async def _attempt_loop(self, is_reconnect: bool) -> bool:
-        tries = self.max_retries + 1        # 首次 + max_retries 次重试
+        tries = self.max_retries + 1        # first try + max_retries retries
         for attempt in range(1, tries + 1):
             self.attempt = attempt
             if self._closing:
@@ -286,26 +288,26 @@ class ConnectionManager:
                            detail, attempt)
                 return True
             self.last_error = detail
-            self._emit(EVT_CONNECT_FAIL, detail or NOT_BROADCAST_HINT, attempt)
+            self._emit(EVT_CONNECT_FAIL, detail or not_broadcast_hint(), attempt)
             if attempt <= self.max_retries:
                 delay = self.backoff[min(attempt - 1, len(self.backoff) - 1)]
                 if delay >= self.remaining():
-                    # 退避都比剩下的预算长：没必要再等，直接收手
+                    # the backoff is longer than the remaining budget: no point waiting, stop now
                     return await self._stop_on_budget()
                 self.delays.append(float(delay))
                 self._emit(EVT_RECONNECT_START,
-                           f"{delay:g}s 后重试（第 {attempt + 1}/{tries} 次）", attempt + 1)
+                           t("conn.retry_in", delay=f"{delay:g}", n=attempt + 1, total=tries), attempt + 1)
                 await self._sleep(delay)
         if self._closing:
-            return False            # 用户取消：不打「放弃重试 / 未找到」的噪
+            return False            # user cancelled: don't add "giving up / not found" noise
         self.state = STATE_FAILED if not self.connected else self.state
         if not self.connected:
-            self._emit(EVT_NOT_FOUND, NOT_BROADCAST_HINT, tries)
-        self._emit(EVT_GIVE_UP, self.last_error or NOT_BROADCAST_HINT, tries)
+            self._emit(EVT_NOT_FOUND, not_broadcast_hint(), tries)
+        self._emit(EVT_GIVE_UP, self.last_error or not_broadcast_hint(), tries)
         return False
 
     async def _stop_on_budget(self) -> bool:
-        """总预算用完：停下并给可操作提示（不再闷头重试）。"""
+        """Total budget used up: stop and give an actionable hint (no more silent retries)."""
         self.budget_exhausted = True
         self.state = STATE_FAILED
         self.stage_text = ""
@@ -320,14 +322,14 @@ class ConnectionManager:
         return False
 
     async def _try_stages(self) -> tuple[bool, str]:
-        """三段式连接（真机实测：扫描扫不到 ≠ 连不上）。
+        """Three-stage connect (measured: "can't find it in a scan" != "can't connect").
 
-        ① find_device_by_address（系统缓存，6s）→ 连接
-        ② 直接用地址建 BleakClient（15s）→ 连接
-        ③ 重新扫描（6s，按名/地址匹配）→ 连接
-        每段独立超时；每段开始时发 stage 事件让界面能显示进度；三段都失败才交给外层退避。
-        真机实测：①常常空等 10s 仍失败，②约 18s 成功 —— 因此默认值收成 6/15/6，
-        避免用户长时间看不到任何反馈。重连从上次地址开始。
+        ① find_device_by_address (system cache, 6s) -> connect
+        ② create a BleakClient straight from the address (15s) -> connect
+        ③ scan again (6s, match by name/address) -> connect
+        Each stage has its own timeout; each emits a stage event when it starts so the UI can show progress; only when all three fail does the outer backoff take over.
+        Measured: ① often waits 10s and still fails, ② succeeds after about 18s, so the defaults were tightened to 6/15/6,
+        so the user isn't left without feedback for long. Reconnects start from the last address.
         """
         address = self.last_address or self.address
         if not address and self._preferred is not None:
@@ -335,52 +337,52 @@ class ConnectionManager:
         errors: list[str] = []
 
         def _timeout(default: float) -> float:
-            """每段超时都不能超过总预算剩余，保证总耗时可控。"""
+            """No stage timeout may exceed what's left of the total budget, so the total time stays bounded."""
             return max(0.05, min(float(default), self.remaining()))
 
         if address:
-            self.stage_text = f"①按地址查找 {address}"
+            self.stage_text = t("conn.stage1", address=address)
             self._emit(EVT_STAGE, self.stage_text, self.attempt)
             result = None
             try:
                 result = await self.transport.find_by_address(address, _timeout(self.find_timeout))
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"①查找异常 {exc}")
+                errors.append(t("conn.stage1_error", err=exc))
             if result is not None:
                 ok, err = await self._connect_and_open(result, "①")
                 if ok:
-                    return True, f"①按地址查找并连接成功 {result.name} ({result.address})"
+                    return True, t("conn.stage1_ok", name=result.name, address=result.address)
                 errors.append(err)
             elif not errors:
-                errors.append("①系统缓存里没有该地址")
+                errors.append(t("conn.stage1_missing"))
 
         if address and self.remaining() > 0:
-            self.stage_text = f"②直接连接 {address}"
+            self.stage_text = t("conn.stage2", address=address)
             self._emit(EVT_STAGE, self.stage_text, self.attempt)
             connected = False
             try:
                 await self.transport.connect_direct(address, _timeout(self.connect_timeout))
                 connected = True
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"②直连失败 {exc}")
+                errors.append(t("conn.stage2_error", err=exc))
                 await self._safe_close()
             if connected:
                 ok, err = await self._open_after_connect("②")
                 if ok:
                     self.last_address = address
-                    return True, f"②直接连接成功 {address}"
+                    return True, t("conn.stage2_ok", address=address)
                 errors.append(err)
 
         if self.remaining() > 0:
-            self.stage_text = "③重新扫描"
+            self.stage_text = t("conn.stage3")
             self._emit(EVT_STAGE, self.stage_text, self.attempt)
         result = await self._resolve_by_scan(_timeout(self.scan_timeout))
         if result is None:
-            errors.append("③扫描未发现匹配设备")
+            errors.append(t("conn.stage3_none"))
         else:
             ok, err = await self._connect_and_open(result, "③")
             if ok:
-                return True, f"③扫描后连接成功 {result.name} ({result.address})"
+                return True, t("conn.stage3_ok", name=result.name, address=result.address)
             errors.append(err)
         return False, " | ".join(errors)
 
@@ -389,7 +391,7 @@ class ConnectionManager:
             await self.transport.connect(result, self.connect_timeout)
         except Exception as exc:  # noqa: BLE001
             await self._safe_close()
-            return False, f"{tag}连接失败 {exc}"
+            return False, t("conn.connect_failed", tag=tag, err=exc)
         ok, err = await self._open_after_connect(tag)
         if not ok:
             return False, err
@@ -397,23 +399,23 @@ class ConnectionManager:
         return True, ""
 
     async def _open_after_connect(self, tag: str) -> tuple[bool, str]:
-        """链路连上之后必须**握手识别成功**才算连上。
+        """Once the link is up, the **handshake/identification must succeed** before it counts as connected.
 
-        P0：以前 device.open() 在「识别失败 / 识别成非 HP20」时照常返回，上层于是判
-        CONNECTED 并发绿灯。链路通 ≠ 设备对，识别结论必须参与判定。
+        P0: device.open() used to return normally on "identification failed / identified as non-HP20", so the upper layer
+        reported CONNECTED with a green light. A working link != the right device; the identification result must be part of the decision.
         """
         try:
             opened = await self.device.open()
         except Exception as exc:  # noqa: BLE001
             await self._safe_close()
-            return False, f"{tag}握手失败 {exc}"
+            return False, t("conn.handshake_failed", tag=tag, err=exc)
         if opened:
             return True, ""
         info = getattr(self.device, "info", None)
-        what = (f"（{info.device_type} 0x{info.dev_header:04X}）" if info is not None
-                else "（识别命令无应答）")
+        what = (t("conn.what_type", type=info.device_type, header=f"{info.dev_header:04X}") if info is not None
+                else t("conn.what_no_reply"))
         await self._safe_close()
-        return False, f"{tag}已连上但设备未识别为 HP20{what}"
+        return False, t("conn.not_hp20", tag=tag, what=what)
 
     async def _safe_close(self) -> None:
         try:
@@ -426,13 +428,13 @@ class ConnectionManager:
             pass
 
     async def _resolve_by_scan(self, timeout: float | None = None) -> ScanResult | None:
-        """第 3 段：重新扫描后按地址/名字匹配。"""
+        """Stage 3: scan again, then match by address/name."""
         timeout = self.scan_timeout if timeout is None else float(timeout)
-        self._emit(EVT_SCAN, f"扫描 {timeout:g}s", self.attempt)
+        self._emit(EVT_SCAN, t("conn.scan", secs=f"{timeout:g}"), self.attempt)
         try:
             found = await self.transport.scan(timeout)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = f"扫描失败: {exc}"
+            self.last_error = t("conn.scan_failed", err=exc)
             return None
         wanted = (self.address or self.last_address or
                   (self._preferred.address if self._preferred else None))
@@ -446,11 +448,11 @@ class ConnectionManager:
                 if hint in (r.name or "").lower():
                     return r
         if wanted is None:
-            # 不盲连：多个候选时交给用户在下拉框里选（以前是 RSSI 最强的任意设备）
+            # Never connect blindly: with several candidates, let the user pick in the drop-down (it used to take the strongest-RSSI device of any kind)
             return pick_unique_candidate(found)
         return None
 
-    # ---------------------------------------------------------------- 事件
+    # ---------------------------------------------------------------- events
     def _emit(self, kind: str, detail: str, attempt: int = 0) -> None:
         event = ConnectEvent(time.time(), kind, detail, attempt)
         self.events.append(event)

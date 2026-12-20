@@ -1,4 +1,4 @@
-"""CSV 编码 / 列头 / 简洁格式（含 Excel 乱码回归）。"""
+"""CSV encoding / headers / compact format (including the Excel mojibake regression)."""
 import csv
 import os
 import tempfile
@@ -6,6 +6,7 @@ import time
 import unittest
 
 import hp20_commands as hc
+import i18n
 import logs
 
 
@@ -21,7 +22,7 @@ class TestEncoding(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
 
     def test_full_csv_has_utf8_bom(self):
-        """Excel 按 GBK 解释无 BOM 的 UTF-8 会乱码 -> 必须写 utf-8-sig。"""
+        """Excel reads BOM-less UTF-8 as GBK and garbles it -> utf-8-sig is required."""
         path = os.path.join(self.dir, "full.csv")
         rec = logs.CsvRecorder(path)
         rec.record(status())
@@ -40,10 +41,14 @@ class TestEncoding(unittest.TestCase):
     def test_chinese_decodes_after_stripping_bom(self):
         path = os.path.join(self.dir, "full.csv")
         rec = logs.CsvRecorder(path)
-        rec.record(status(mode=4))
+        i18n.set_lang("zh")          # Chinese text exercises the non-ASCII path the BOM protects
+        try:
+            rec.record(status(mode=4))
+        finally:
+            i18n.set_lang("en")
         rec.close()
         text = open(path, encoding="utf-8-sig").read()
-        self.assertIn("维修", text)
+        self.assertIn("维修", text)          # zh mode name "Repair"
 
 
 class TestFullCsv(unittest.TestCase):
@@ -54,26 +59,26 @@ class TestFullCsv(unittest.TestCase):
         self.assertEqual(rec.close(), 1)
         with open(path, encoding="utf-8-sig", newline="") as fh:
             rows = list(csv.reader(fh))
-        self.assertEqual(tuple(rows[0]), logs.CSV_HEADER)
+        self.assertEqual(tuple(rows[0]), logs.csv_header())
         self.assertEqual(len(rows), 2)
-        self.assertEqual(len(rows[1]), len(logs.CSV_HEADER))
+        self.assertEqual(len(rows[1]), len(logs.csv_header()))
         row = dict(zip(rows[0], rows[1]))
-        # 表头已中文化（仿手机 APP）；列序与数值不变，只是文字变了
-        self.assertEqual(row["当前温度(℃)"], "50")
-        self.assertEqual(row["输出功率(W)"], "44")
-        self.assertEqual(row["供电功率(W)"], "45")
-        self.assertEqual(row["功率占比(%)"], "97.8")
-        self.assertEqual(row["计时"], "19:13")     # 1229 -> 64 进制 19:13
-        self.assertEqual(row["输出状态"], "加热模式运行中")
+        # Header text is translated (en default, zh with --lang zh); column order and values are unchanged
+        self.assertEqual(row["Current temp (℃)"], "50")
+        self.assertEqual(row["Output power (W)"], "44")
+        self.assertEqual(row["Supply power (W)"], "45")
+        self.assertEqual(row["Power share (%)"], "97.8")
+        self.assertEqual(row["Timer"], "19:13")     # 1229 -> base 64 -> 19:13
+        self.assertEqual(row["Output state"], "Heating running")
 
     def test_no_fan_column(self):
-        self.assertNotIn("fan_on", logs.CSV_HEADER)
-        self.assertFalse(any("fan" in c for c in logs.CSV_HEADER))
+        self.assertNotIn("fan_on", logs.csv_header())
+        self.assertFalse(any("fan" in c.lower() for c in logs.csv_header()))
 
 
 class TestCompactCsv(unittest.TestCase):
     def test_header_matches_phone_app(self):
-        self.assertEqual(logs.COMPACT_HEADER, ("时间", "V(℃)", "A(W)"))
+        self.assertEqual(logs.compact_header(), ("Time", "V(℃)", "A(W)"))
 
     def test_row_format(self):
         path = os.path.join(tempfile.mkdtemp(), "compact.csv")
@@ -81,7 +86,7 @@ class TestCompactCsv(unittest.TestCase):
         rec.record(status(temp=50, power=0))
         rec.close()
         text = open(path, encoding="utf-8-sig").read().splitlines()
-        self.assertEqual(text[0], "时间,V(℃),A(W)")
+        self.assertEqual(text[0], "Time,V(℃),A(W)")
         stamp, temp, power = text[1].split(",")
         self.assertRegex(stamp, r"^\d{2}:\d{2}:\d{2}:\d{3}$")
         self.assertEqual(temp, "50.0")

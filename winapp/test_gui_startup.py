@@ -1,4 +1,4 @@
-"""GUI 启动排程决策（BUG：只给了 --address 却不自动连接）。"""
+"""GUI startup scheduling decisions (BUG: given only --address, it didn't connect automatically)."""
 import unittest
 
 import atk_hp20 as app_mod
@@ -20,7 +20,7 @@ class TestShouldAutoConnect(unittest.TestCase):
         self.assertTrue(app_mod.should_auto_connect(self.base(sim=True)))
 
     def test_address_auto_connects(self):
-        """真机验收 BUG：带 --address 启动必须自动连接。"""
+        """Real-device acceptance BUG: starting with --address must connect automatically."""
         self.assertTrue(app_mod.should_auto_connect(
             self.base(address="AA:BB:CC:DD:EE:FF")))
 
@@ -31,7 +31,7 @@ class TestShouldAutoConnect(unittest.TestCase):
         self.assertFalse(app_mod.should_auto_connect(self.base()))
 
     def test_address_plus_smoke_auto_connects(self):
-        """真机复现的正是这一条：--address + --smoke 40 时必须发起连接。"""
+        """Exactly what reproduced on the real device: --address + --smoke 40 must start a connect."""
         self.assertTrue(app_mod.should_auto_connect(
             self.base(address="AA:BB:CC:DD:EE:FF", smoke=40.0)))
 
@@ -42,7 +42,7 @@ class TestShouldAutoConnect(unittest.TestCase):
 
 
 class TestScheduleStartup(unittest.TestCase):
-    """用可注入的 schedule 替身断言「排了哪些启动任务」。"""
+    """Use an injectable schedule stand-in to assert "which startup tasks were scheduled"."""
 
     def run_schedule(self, args):
         calls = []

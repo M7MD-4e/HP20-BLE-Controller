@@ -1,8 +1,8 @@
-"""用户报的界面 BUG：待机时输出功率进度条卡死不动，应该显示 0%。
+"""UI BUG reported by the user: in standby the output power bar got stuck instead of showing 0%.
 
-根因：进度条的值直接取 `[6]/[2]`（output_power_w / supply_power_w）。真机待机帧仍报
-1~2 W 的静态读数（docs/hp20_extra_findings.md 待机帧 A：输出 2 W / 供电 65 W），
-于是待机时进度条稳定停在 1~3% 一动不动；而且它只在收到状态帧时更新，断开后还留着上一帧。
+Root cause: the bar's value came straight from `[6]/[2]` (output_power_w / supply_power_w). The real device's standby frames still report
+a static 1-2 W reading (docs/hp20_extra_findings.md standby frame A: output 2 W / supply 65 W),
+so in standby the bar sat at 1-3% without moving; and it only updated on status frames, keeping the last frame after a disconnect.
 """
 import unittest
 
@@ -17,16 +17,16 @@ def status(supply=140, output=11, mode=2, state=0x02, temp=35, target=250):
 
 
 class TestBarPowerPercent(unittest.TestCase):
-    """纯函数：进度条的占比口径。"""
+    """Pure function: how the bar's share is calculated."""
 
     def test_no_status_is_zero(self):
         self.assertEqual(hc.bar_power_percent(None), 0.0)
 
     def test_standby_real_frame_is_zero(self):
-        """真机待机帧：输出 2 W / 供电 65 W —— 设备残留值，界面与 CSV 都要按 0 处理。"""
+        """Real standby frame: output 2 W / supply 65 W is a leftover value; the UI and CSV must both treat it as 0."""
         standby = status(supply=65, output=2, mode=hc.MODE_IDLE, state=0x00)
-        self.assertEqual(standby.effective_power_w, 0)     # V 阶段统一口径
-        self.assertEqual(standby.power_percent, 0.0)       # CSV power_pct 同样写 0
+        self.assertEqual(standby.effective_power_w, 0)     # phase V: one rule everywhere
+        self.assertEqual(standby.power_percent, 0.0)       # CSV power_pct also writes 0
         self.assertEqual(hc.bar_power_percent(standby), 0.0)
 
     def test_standby_with_big_supply_also_zero(self):
@@ -49,7 +49,7 @@ def _app_or_skip(test):
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     import atk_hp20 as app_mod
     opts = app_mod.build_parser().parse_args(["--sim"])
@@ -64,7 +64,7 @@ def _app_or_skip(test):
 
 
 class TestPowerBarWidget(unittest.TestCase):
-    """界面级：每次状态帧都重画进度条，待机归零、且不保留上一帧。"""
+    """UI level: every status frame redraws the bar; standby goes to zero and the last frame isn't kept."""
 
     def setUp(self):
         self.root, self.app = _app_or_skip(self)
@@ -92,8 +92,8 @@ class TestPowerBarWidget(unittest.TestCase):
         self.app._on_status(status(supply=65, output=2, mode=hc.MODE_IDLE, state=0x00))
         self.root.update()
         self.assertEqual(self.bar_text(), "0%")
-        self.assertEqual(self.app.power_pct_var.get(), "输出功率占比 0%")
-        self.assertEqual(self.bar_width(), 0.0, "待机时进度条不该有任何填充")
+        self.assertEqual(self.app.power_pct_var.get(), "Output power share 0%")
+        self.assertEqual(self.bar_width(), 0.0, "the bar must have no fill in standby")
 
     def test_every_frame_recomputed_not_carried_over(self):
         self.app._on_status(status(supply=140, output=11))          # 7.9%
@@ -102,20 +102,20 @@ class TestPowerBarWidget(unittest.TestCase):
         self.assertGreater(self.bar_width(), 0.0)
         self.app._on_status(status(supply=65, output=2, mode=hc.MODE_IDLE, state=0x00))
         self.root.update()
-        self.assertEqual(self.bar_text(), "0%", "上一帧的占比不能留着")
+        self.assertEqual(self.bar_text(), "0%", "the previous frame's share must not stay")
         self.assertEqual(self.bar_width(), 0.0)
         self.app._on_status(status(supply=140, output=44, mode=2))   # 31.4%
         self.root.update()
-        self.assertEqual(self.bar_text(), "31%", "回到加热帧要重新算出来")
+        self.assertEqual(self.bar_text(), "31%", "back on a heating frame it must be recalculated")
 
     def test_link_down_resets_bar(self):
         self.app._on_status(status(supply=140, output=11))
         self.root.update()
         self.assertNotEqual(self.bar_text(), "0%")
-        self.app._set_link(False, "未连接")
+        self.app._set_link(False, "Not connected")
         self.root.update()
         self.assertEqual(self.bar_text(), "0%")
-        self.assertEqual(self.app.power_pct_var.get(), "输出功率占比 0%")
+        self.assertEqual(self.app.power_pct_var.get(), "Output power share 0%")
 
 
 if __name__ == "__main__":

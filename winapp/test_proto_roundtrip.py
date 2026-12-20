@@ -1,9 +1,9 @@
-"""第 3 阶段验收：协议布局的「编码」与「解码」必须共用同一份实现（往返测试）。
+"""Phase 3 acceptance: "encoding" and "decoding" of each protocol layout must share one implementation (round-trip tests).
 
-以前 0x03 的 [index]+i16le 布局有 3 份实现（hp20_commands 里没人调用的 frame_*、
-hp20_device 手拼、sim_device 手解 struct），改一处不改另一处就会出现「发对帧但解析错」，
-而且模拟器照旧骗过测试。现在编码只走 hc.frame_*、解码只走 hc.parse_set_thermostat /
-hc.unpack_* / hc.parse_realtime，下面用往返测试把它们钉在一起。
+The 0x03 [index]+i16le layout used to have 3 implementations (the unused frame_* in hp20_commands,
+hand-built in hp20_device, hand-unpacked struct in sim_device); change one but not the others and you get "right frame, wrong parse",
+while the simulator still fooled the tests. Now encoding only goes through hc.frame_* and decoding only through hc.parse_set_thermostat /
+hc.unpack_* / hc.parse_realtime; the round-trip tests below pin them together.
 """
 import unittest
 
@@ -13,10 +13,10 @@ from sim_device import Hp20SimCore
 
 
 class TestThermostatLayoutRoundTrip(unittest.TestCase):
-    """0x03 = [index] + i16le：frame_set_thermostat 编出来的必须能被 parse 解回。"""
+    """0x03 = [index] + i16le: whatever frame_set_thermostat encodes must parse back."""
 
     def test_round_trip_all_indices_and_temps(self):
-        for index in range(5):                      # 0..3 = T1..T4，4 = T5 目标
+        for index in range(5):                      # 0..3 = T1..T4, 4 = T5 target
             for temp in (-20, -1, 0, 60, 180, 250, 300):
                 payload = framing.parse_frame(hc.frame_set_thermostat(index, temp)).payload
                 self.assertEqual(hc.parse_set_thermostat(payload), (index, temp),
@@ -28,7 +28,7 @@ class TestThermostatLayoutRoundTrip(unittest.TestCase):
         self.assertIsNone(hc.parse_set_thermostat(b"\x04\x00"))
 
     def test_sim_decodes_thermostat_with_same_layout(self):
-        """模拟设备必须用同一份解码：改成 0x03 index=4 后它的 t5 要跟着变。"""
+        """The simulated device must use the same decoder: after 0x03 index=4 its t5 must follow."""
         core = Hp20SimCore()
         core.handle(framing.parse_frame(hc.frame_set_thermostat(hc.TARGET_INDEX, 120)))
         self.assertEqual(core.t5, 120)
@@ -37,7 +37,7 @@ class TestThermostatLayoutRoundTrip(unittest.TestCase):
 
 
 class TestSimStatusPayloadRoundTrip(unittest.TestCase):
-    """sim 用 hc.build_realtime_payload 造的帧，必须能被 hc.parse_realtime 原样解回。"""
+    """Frames built by sim with hc.build_realtime_payload must decode unchanged with hc.parse_realtime."""
 
     def test_status_payload_parses_back(self):
         core = Hp20SimCore()
@@ -49,14 +49,14 @@ class TestSimStatusPayloadRoundTrip(unittest.TestCase):
         core.output_power_w = 45
         core.timer_left = 1229.0
         payload = core.status_payload()
-        self.assertEqual(len(payload), 11, "状态帧 payload 必须 11 字节")
+        self.assertEqual(len(payload), 11, "the status frame payload must be 11 bytes")
         st = hc.parse_realtime(payload)
         self.assertIsNotNone(st)
         self.assertEqual(st.current_temp, 61)
         self.assertEqual(st.target_temp, 60)
         self.assertEqual(st.channel_or_stage, 1)
         self.assertEqual(st.mode, hc.MODE_HEATING)
-        self.assertEqual(st.mode_name, "加热")
+        self.assertEqual(st.mode_name, "Heating")
         self.assertEqual(st.output_power_w, 45)
         self.assertEqual(st.supply_power_w, core.SUPPLY_POWER_W)
         self.assertEqual(st.input_voltage_raw, core.INPUT_VOLTAGE_RAW)
@@ -64,7 +64,7 @@ class TestSimStatusPayloadRoundTrip(unittest.TestCase):
         self.assertEqual(st.timer_text, "19:13")
 
     def test_idle_status_uses_timer_sentinel(self):
-        """计时未启用时用协议哨兵（唯一真源 Proto.TIMER_OFF_SENTINEL）。"""
+        """With the timer off, the protocol sentinel is used (single source: Proto.TIMER_OFF_SENTINEL)."""
         core = Hp20SimCore()
         core.heating = False
         core.timer_left = None
@@ -74,7 +74,7 @@ class TestSimStatusPayloadRoundTrip(unittest.TestCase):
         self.assertEqual(st.mode, hc.MODE_IDLE)
 
     def test_sim_8x_u16_payloads_use_protocol_packers(self):
-        """0x06/0x0B 的 8×u16 复用 hc.pack_u16/unpack_u16：写进去什么要读得回什么。"""
+        """The 8×u16 of 0x06/0x0B reuse hc.pack_u16/unpack_u16: what goes in must come back out."""
         core = Hp20SimCore()
         curve = [150, 120, 180, 90, 260, 60, 80, 300]
         core.handle(framing.parse_frame(hc.frame_set_reflow(curve)))
@@ -83,7 +83,7 @@ class TestSimStatusPayloadRoundTrip(unittest.TestCase):
 
 
 class TestProtoIsSingleSource(unittest.TestCase):
-    """常量只留一处：其它模块的取值必须全部等于 Proto 里的定义。"""
+    """Constants live in one place only: every other module's values must equal the definitions in Proto."""
 
     def test_framing_derives_from_proto(self):
         import framing

@@ -1,4 +1,4 @@
-"""设备层：识别、单命令在途、节流、暂停轮询、超时重试、参数自动刷新。"""
+"""Device layer: identification, one command in flight, throttling, pausing polling, timeout retries, automatic parameter refresh."""
 import asyncio
 import time
 import unittest
@@ -10,7 +10,7 @@ from transport import ScanResult, Transport
 
 
 class FakeTransport(Transport):
-    """可编排应答的传输替身。"""
+    """Transport stand-in with scriptable replies."""
 
     def __init__(self):
         super().__init__()
@@ -23,12 +23,12 @@ class FakeTransport(Transport):
             current_temp=60, supply_power_w=140, output_power_w=6, target_temp=180,
             channel_or_stage=0, mode=2, w2=0x0045)
         self.auto_reply = True
-        self.empty_ack_for: set[int] = set()    # 这些 cmd 故意回空 payload
-        self.fail_connects = 0                  # >0 时 connect 抛错（模拟设备被占用/未广播）
+        self.empty_ack_for: set[int] = set()    # these cmds deliberately reply with an empty payload
+        self.fail_connects = 0                  # >0: connect raises (simulates the device being in use / not advertising)
         self.connect_calls = 0
-        self.fail_find = 0                      # >0 时 find_by_address 返回 None（模拟缓存未命中）
-        self.fail_direct = 0                    # >0 时 connect_direct 抛错
-        self.stage_order: list[str] = []        # 记录三段式实际走了哪几段
+        self.fail_find = 0                      # >0: find_by_address returns None (simulates a cache miss)
+        self.fail_direct = 0                    # >0: connect_direct raises
+        self.stage_order: list[str] = []        # records which of the three stages actually ran
         self.scan_results_override: list | None = None
         self._parser = framing.FrameParser(header=framing.REQ_HEADER)
         self._connected = False
@@ -57,14 +57,14 @@ class FakeTransport(Transport):
         self.stage_order.append("direct")
         if self.fail_direct > 0:
             self.fail_direct -= 1
-            raise RuntimeError("direct connect failed (模拟)")
+            raise RuntimeError("direct connect failed (simulated)")
         await self.connect(ScanResult(address, "(direct)", None, "fake"))
 
     async def connect(self, target=None, timeout: float = 5.0):
         self.connect_calls += 1
         if self.fail_connects > 0:
             self.fail_connects -= 1
-            raise RuntimeError("Not connected (模拟：设备被占用/未广播)")
+            raise RuntimeError("Not connected (simulated: device in use / not advertising)")
         self._connected = True
 
     async def disconnect(self):
@@ -97,13 +97,13 @@ class FakeTransport(Transport):
             elif cmd in self.empty_ack_for:
                 reply = hc.response_frame(cmd, b"")
             else:
-                reply = hc.response_frame(cmd, b"\x00")   # 真机写命令 ACK 带 1 字节
+                reply = hc.response_frame(cmd, b"\x00")   # real-device write ACK carries 1 byte
             if self.reply_delay:
                 await asyncio.sleep(self.reply_delay)
             if self.on_data is not None:
                 self.on_data(reply)
 
-    def simulate_disconnect(self, reason: str = "模拟掉线") -> None:
+    def simulate_disconnect(self, reason: str = "simulated drop") -> None:
         self._connected = False
         cb = self.on_disconnect
         if cb is not None:
@@ -169,15 +169,15 @@ class TestNonHp20(DeviceCase):
         self.assertIsNone(await self.device.read_presets())
         self.assertFalse(await self.device.set_preheat(0))
         self.assertFalse(await self.device.poll_once())
-        self.assertEqual(len(self.transport.writes), before, "非 HP20 不应再发任何帧")
-        self.assertTrue(any("非 HP20" in line for line in self.logs))
+        self.assertEqual(len(self.transport.writes), before, "a non-HP20 must not be sent any more frames")
+        self.assertTrue(any("not an hp20" in line.lower() for line in self.logs))
 
 
 class TestTransactions(DeviceCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         await self.device.open(handshake_delay=0)
-        await asyncio.sleep(0.1)          # 让轮询的首拍落地，后面的断言只看自己发的帧
+        await asyncio.sleep(0.1)          # let polling's first tick land; the assertions below look only at our own frames
         self.transport.writes.clear()
 
     async def test_timeout_returns_false(self):
@@ -186,7 +186,7 @@ class TestTransactions(DeviceCase):
         self.assertFalse(await self.device.set_preheat(0))
         self.assertGreaterEqual(time.monotonic() - started, 0.25)
         self.assertEqual(self.device.stats.timeouts, 1)
-        self.assertTrue(any("应答超时" in line for line in self.logs))
+        self.assertTrue(any("Reply timed out" in line for line in self.logs))
 
     async def test_write_gap_respected(self):
         for ch in range(3):
@@ -194,7 +194,7 @@ class TestTransactions(DeviceCase):
         stamps = [ts for ts, data in self.transport.writes
                   if framing.parse_frame(data).cmd == hc.CMD_SET_PREHEAT]
         gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-        self.assertTrue(gaps and all(g >= 0.010 for g in gaps), f"写间隔过小: {gaps}")
+        self.assertTrue(gaps and all(g >= 0.010 for g in gaps), f"write gap too small: {gaps}")
 
     async def test_busy_rejects_concurrent_command(self):
         self.transport.reply_delay = 0.12
@@ -204,7 +204,7 @@ class TestTransactions(DeviceCase):
         await first
         self.assertFalse(second)
         self.assertEqual(self.device.stats.busy_rejects, 1)
-        self.assertTrue(any("指令任务繁忙，拒绝重复调用" in line for line in self.logs))
+        self.assertTrue(any("Command busy, duplicate call rejected" in line for line in self.logs))
 
     async def test_poll_is_suppressed_while_write_in_flight(self):
         self.transport.reply_delay = 0.12
@@ -218,7 +218,7 @@ class TestTransactions(DeviceCase):
         self.transport.empty_ack_for.add(hc.CMD_SET_PREHEAT)
         self.assertFalse(await self.device.set_preheat(0))
         self.assertEqual(self.device.stats.empty_acks, 1)
-        self.assertTrue(any("应答 payload 为空" in line for line in self.logs))
+        self.assertTrue(any("Empty reply payload" in line for line in self.logs))
 
     async def test_send_raw_full_frame(self):
         raw = bytes.fromhex("AF09020A003C")
@@ -243,8 +243,8 @@ class TestHeatingControl(DeviceCase):
                                                  hc.CMD_SET_PREHEAT)]
 
     async def test_start_heating_without_target_sends_only_channel(self):
-        """target=None：只用挡位预设，只发一帧 0x05（不覆盖目标）。"""
-        await self.device.read_presets()          # 让预设已知（[200,250,300,350]）
+        """target=None: use only the channel preset, send a single 0x05 (target not overridden)."""
+        await self.device.read_presets()          # make the presets known ([200,250,300,350])
         self.transport.writes.clear()
         self.assertTrue(await self.device.start_heating(2))
         frames = self.heating_frames()
@@ -252,41 +252,41 @@ class TestHeatingControl(DeviceCase):
         self.assertEqual(frames[0].raw, hc.frame_set_preheat(2))
 
     async def test_start_heating_custom_target_after_channel(self):
-        """BUG 修复点：自定义目标必须在 0x05 之后，否则会被挡位预设覆盖。"""
+        """BUG fix: the custom target must come after 0x05, or the channel preset overwrites it."""
         self.assertTrue(await self.device.start_heating(2, 150))
         frames = self.heating_frames()
         self.assertEqual([f.cmd for f in frames],
                          [hc.CMD_SET_PREHEAT, hc.CMD_SET_THERMOSTAT],
-                         "先发挡位(0x05)，再把目标覆盖成自定义值(0x03)")
+                         "send the channel (0x05) first, then override the target with the custom value (0x03)")
         self.assertEqual(frames[0].raw, hc.frame_set_preheat(2))
         self.assertEqual(frames[1].raw, hc.frame_set_thermostat(hc.TARGET_INDEX, 150))
         self.assertEqual(frames[1].payload[0], hc.TARGET_INDEX)
         self.assertEqual(int.from_bytes(frames[1].payload[1:3], "little", signed=True), 150)
 
     async def test_custom_target_equal_to_preset_is_skipped(self):
-        """自定义目标与挡位预设相同 -> 不必要地再发 0x03。"""
-        await self.device.read_presets()          # FAKE 返回 [200,250,300,350]
+        """Custom target equals the channel preset -> no needless extra 0x03."""
+        await self.device.read_presets()          # FAKE returns [200,250,300,350]
         self.assertEqual(self.device._preset_of(1), 250)
         self.transport.writes.clear()
         self.assertTrue(await self.device.start_heating(1, 250))
         frames = self.heating_frames()
         self.assertEqual([f.cmd for f in frames], [hc.CMD_SET_PREHEAT])
-        self.assertTrue(any("预设相同" in line for line in self.logs))
+        self.assertTrue(any("equals the T" in line for line in self.logs))
 
     async def test_start_heating_aborts_when_channel_write_fails(self):
         self.transport.drop[hc.CMD_SET_PREHEAT] = 1
         self.assertFalse(await self.device.start_heating(0, 60))
         self.assertNotIn(hc.CMD_SET_THERMOSTAT, self.transport.cmds(),
-                         "选挡位失败就不该再发自定义目标")
+                         "if selecting the channel fails, the custom target must not be sent")
 
     async def test_stop_heating_defaults_to_t4_channel(self):
-        """默认停止 = 0x05 [3] 选 T4 停止通道（等价官方 APP 的停止）。"""
+        """Default stop = 0x05 [3] selects the T4 stop channel (equivalent to the official APP's stop)."""
         self.assertTrue(await self.device.stop_heating())
         tx = [d for _, d in self.transport.writes
               if framing.parse_frame(d).cmd == hc.CMD_SET_PREHEAT]
         self.assertEqual(framing.to_hex(tx[-1]), "AF 09 02 05 01 03 3D")
         self.assertTrue(any("T4" in line for line in self.logs))
-        # 默认路径不该再发 0x03 置 0
+        # the default path must no longer send 0x03 set to 0
         cmds = [framing.parse_frame(d).cmd for _, d in self.transport.writes]
         self.assertNotIn(hc.CMD_SET_THERMOSTAT, cmds)
 
@@ -295,16 +295,16 @@ class TestHeatingControl(DeviceCase):
         tx = [d for _, d in self.transport.writes
               if framing.parse_frame(d).cmd == hc.CMD_SET_THERMOSTAT]
         self.assertEqual(framing.to_hex(tx[-1]), "AF 09 02 03 03 04 00 00 3C")
-        self.assertTrue(any("备用" in line for line in self.logs))
+        self.assertTrue(any("fallback" in line for line in self.logs))
 
     async def test_stop_and_start_are_serialised(self):
-        """两次事务都遵守写间隔与单命令在途（不会并发写信）。"""
+        """Both transactions respect the write gap and one command in flight (no concurrent writes)."""
         self.assertTrue(await self.device.stop_heating())
         self.assertTrue(await self.device.start_heating(1, 80))
         stamps = [ts for ts, d in self.transport.writes
                   if framing.parse_frame(d).cmd in (hc.CMD_SET_THERMOSTAT, hc.CMD_SET_PREHEAT)]
         gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-        self.assertTrue(all(g >= 0.010 for g in gaps), f"写间隔过小: {gaps}")
+        self.assertTrue(all(g >= 0.010 for g in gaps), f"write gap too small: {gaps}")
 
 
 class TestRetry(unittest.IsolatedAsyncioTestCase):
@@ -321,7 +321,7 @@ class TestRetry(unittest.IsolatedAsyncioTestCase):
             transport.drop[hc.CMD_SET_PREHEAT] = 1
             self.assertTrue(await device.set_preheat(2))
             self.assertEqual(device.stats.retries, 1)
-            self.assertTrue(any("重试" in line for line in logs))
+            self.assertTrue(any("retry" in line for line in logs))
         finally:
             await device.close()
             await transport.disconnect()
@@ -349,9 +349,9 @@ class TestDataPaths(DeviceCase):
         self.assertTrue(await self.device.poll_once())
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].current_temp, 60)
-        self.assertEqual(seen[0].input_voltage_raw, 200)   # [3:5] 是输入电压 ×0.1V
+        self.assertEqual(seen[0].input_voltage_raw, 200)   # [3:5] is the input voltage x0.1V
         self.assertEqual(seen[0].voltage_text, "20.0V")
-        self.assertEqual(seen[0].mode_name, "加热")
+        self.assertEqual(seen[0].mode_name, "Heating")
 
     async def test_short_status_payload_counted(self):
         self.transport.status_payload = b"\x01\x02\x03"
@@ -366,12 +366,12 @@ class TestDataPaths(DeviceCase):
         device.on_system = self.logs.append
         await transport.connect()
         await device.open(handshake_delay=0)
-        await asyncio.sleep(0.15)      # 先用原 payload 建立 w2 基线，再看"变化"
+        await asyncio.sleep(0.15)      # first set a w2 baseline with the original payload, then watch for a "change"
         transport.writes.clear()
         return transport, device
 
     async def test_ticking_w2_never_triggers_param_reads(self):
-        """L 阶段 bug：W2 每秒都在变，绝不能用它当补读触发条件。"""
+        """Phase L bug: W2 changes every second, so it must never be used to trigger a re-read."""
         for auto_refresh in (True, False):
             transport, device = await self._fresh_device(auto_refresh=auto_refresh)
             try:
@@ -382,14 +382,14 @@ class TestDataPaths(DeviceCase):
                     await asyncio.sleep(0.12)
                 cmds = transport.cmds()
                 self.assertNotIn(hc.CMD_GET_THERMOSTAT, cmds,
-                                 f"auto_refresh={auto_refresh} 时不该补读预设")
+                                 f"auto_refresh={auto_refresh} must not re-read the presets")
                 self.assertNotIn(hc.CMD_GET_REPAIR, cmds,
-                                 f"auto_refresh={auto_refresh} 时不该补读维修参数")
+                                 f"auto_refresh={auto_refresh} must not re-read the repair parameters")
             finally:
                 await device.close()
 
     async def test_default_is_not_auto_refresh(self):
-        """默认关闭：用户没点读取，就不许自动发 0x04/0x0C。"""
+        """Off by default: if the user didn't click read, 0x04/0x0C must not be sent automatically."""
         transport = FakeTransport()
         device = Hp20Device(transport, timeout=0.3, tick=0.005, write_gap=0.0,
                             poll_interval=0.05, retries=0)
@@ -397,12 +397,12 @@ class TestDataPaths(DeviceCase):
         await device.close()
 
     async def test_mode_change_triggers_refresh_only_when_enabled(self):
-        """能力保留但收紧为「mode 变化」触发；关闭时连 mode 变化也不读。"""
+        """The ability is kept but narrowed to "mode change" triggers; when off, even a mode change reads nothing."""
         transport, device = await self._fresh_device(auto_refresh=True)
         try:
             transport.status_payload = hc.build_realtime_payload(
                 current_temp=60, supply_power_w=140, output_power_w=6, target_temp=180,
-                channel_or_stage=0, mode=4, w2=0x0087)     # 2 -> 4：mode 变化
+                channel_or_stage=0, mode=4, w2=0x0087)     # 2 -> 4: mode change
             await asyncio.sleep(0.5)
             cmds = transport.cmds()
             self.assertIn(hc.CMD_GET_THERMOSTAT, cmds)
@@ -411,7 +411,7 @@ class TestDataPaths(DeviceCase):
             await device.close()
 
     async def test_internal_reads_are_silent(self):
-        """内部补读要标记 silent，界面据此不弹提示。"""
+        """Internal re-reads must be marked silent, so the UI shows no hint for them."""
         got = []
         self.device.on_params = lambda kind, values, silent=False: got.append(
             (kind, silent))
@@ -420,7 +420,7 @@ class TestDataPaths(DeviceCase):
         self.assertEqual(got, [("presets", True), ("presets", False)])
 
     async def test_rearm_poll_applies_new_interval(self):
-        """界面改轮询间隔后立刻重排，不必等完旧的长周期。"""
+        """After the UI changes the poll interval it reschedules at once, without waiting out the old long period."""
         transport = FakeTransport()
         device = Hp20Device(transport, timeout=0.3, tick=0.005, write_gap=0.0,
                             poll_interval=30.0, retries=0)

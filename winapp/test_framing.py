@@ -1,4 +1,4 @@
-"""组帧/LRC/长度驱动解析 —— 用协议文档里的真实帧做硬断言。"""
+"""Frame building / LRC / length-driven parsing: hard assertions using real frames from the protocol document."""
 import unittest
 
 import framing
@@ -23,12 +23,12 @@ class TestBuildAndLrc(unittest.TestCase):
         frame = hc.frame_set_reflow([150, 60, 180, 90, 235, 45, 100, 30])
         self.assertEqual(framing.to_hex(frame),
                          "AF 09 02 06 10 96 00 3C 00 B4 00 5A 00 EB 00 2D 00 64 00 1E 00 B6")
-        # 长度字段 = 16 → 总长 22
+        # length field = 16 -> total length 22
         self.assertEqual(frame[4], 16)
         self.assertEqual(len(frame), 6 + 16)
 
     def test_el15_baseline_still_valid(self):
-        """新签名下 EL15 基准帧逐字节不变（dev 0x0307）。"""
+        """With the new signature the EL15 reference frame is unchanged byte for byte (dev 0x0307)."""
         self.assertEqual(framing.to_hex(framing.build_frame(0x08, b"", **EL)),
                          "AF 07 03 08 00 3F")
         self.assertEqual(framing.to_hex(framing.build_frame(0x03, b"\x01", **EL)),
@@ -128,7 +128,7 @@ class TestStreamParser(unittest.TestCase):
         self.assertEqual(parser.bad_lrc, 1)
 
     def test_corrupt_length_field_resyncs(self):
-        """长度字段被写小 -> LRC 必失败 -> 逐字节重同步后仍能拿到下一帧。"""
+        """Length field too small -> LRC must fail -> byte-by-byte resync still recovers the next frame."""
         bad = bytearray(self.status)
         bad[4] = 0x00
         parser = framing.FrameParser()
@@ -137,7 +137,7 @@ class TestStreamParser(unittest.TestCase):
         self.assertGreaterEqual(parser.bad_lrc, 1)
 
     def test_oversize_length_field_waits_instead_of_emitting_garbage(self):
-        """长度字段被写大时无从判断，只能等数据（不能瞎产出）。"""
+        """A length field that is too large can't be detected, so we can only wait for data (never emit garbage)."""
         bad = bytearray(self.status)
         bad[4] = 0xFF
         parser = framing.FrameParser()
@@ -151,7 +151,7 @@ class TestStreamParser(unittest.TestCase):
         self.assertEqual([f.cmd for f in frames], [hc.CMD_SET_THERMOSTAT] * 3)
 
     def test_resync_after_truncated_frame(self):
-        """半截帧残留 + 后面跟一个完整帧：丢残留，好帧照出。"""
+        """Leftover half frame followed by a complete frame: drop the leftover, emit the good frame."""
         parser = framing.FrameParser()
         self.assertEqual(parser.feed(self.status[:7]), [])
         frames = parser.feed(self.status)

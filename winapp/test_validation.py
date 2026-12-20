@@ -1,9 +1,9 @@
-"""第 3 阶段验收：命令路径改走 hp20_commands.frame_* 之后，入参校验必须真的活着。
+"""Phase 3 acceptance: now that the command path goes through hp20_commands.frame_*, argument validation must really be alive.
 
-修复前 hp20_device 自己 `framing.build_frame(cmd, payload, ...)` 手拼 payload，
-而唯一带校验的 `frame_set_thermostat` / `frame_set_preheat` / `_check8` 全项目 0 调用 ——
-校验只活在没人走的代码里。现在设备层只用 frame_*，非法入参必须**在发帧之前**抛异常，
-且控制器上不能出现任何帧。
+Before the fix, hp20_device built payloads by hand with `framing.build_frame(cmd, payload, ...)`,
+while the only validating `frame_set_thermostat` / `frame_set_preheat` / `_check8` had 0 callers in the whole project:
+validation only lived in code nobody ran. Now the device layer only uses frame_*, invalid arguments must raise **before a frame is sent**,
+and no frame may reach the controller.
 """
 import unittest
 
@@ -41,7 +41,7 @@ class TestFrameValidationIsAlive(ValidationCase):
     async def test_thermostat_index_out_of_range_rejected(self):
         with self.assertRaises(ValueError):
             await self.device.set_thermostat(9, 100)
-        self.assertEqual(self.writes(), [], "非法 index 绝不能真的发出帧")
+        self.assertEqual(self.writes(), [], "an invalid index must never actually send a frame")
 
     async def test_thermostat_index_negative_rejected(self):
         with self.assertRaises(ValueError):
@@ -64,7 +64,7 @@ class TestFrameValidationIsAlive(ValidationCase):
         self.assertEqual(self.writes(), [])
 
     async def test_bad_dev_id_rejected_before_write(self):
-        """cmd 层次之外：dev_id 越界同样必须在发帧前抛（build_frame 校验复活）。"""
+        """Beyond the cmd level: an out-of-range dev_id must also raise before sending (build_frame validation revived)."""
         bad = Hp20Device(self.transport, dev_id=0x1FF, family=hc.FAMILY, timeout=0.3,
                          tick=0.005, write_gap=0.0, poll_interval=30.0)
         try:
@@ -76,7 +76,7 @@ class TestFrameValidationIsAlive(ValidationCase):
 
 
 class TestDeviceLayerUsesFrameBuilders(ValidationCase):
-    """设备层发出的字节必须与 hc.frame_* 完全一致（否则「真源」只是名义上的）。"""
+    """Bytes sent by the device layer must equal hc.frame_* exactly (otherwise the "single source" is only nominal)."""
 
     async def test_set_preheat_bytes(self):
         self.assertTrue(await self.device.set_preheat(2))
@@ -107,7 +107,7 @@ class TestDeviceLayerUsesFrameBuilders(ValidationCase):
             await dev.close()
 
     async def test_long_name_truncated_to_20_bytes(self):
-        """名字超长不是错误：按协议截到 20 字节（行为与 frame_set_name 一致）。"""
+        """An over-long name is not an error: it is truncated to 20 bytes per the protocol (same as frame_set_name)."""
         self.assertTrue(await self.device.write_name("A" * 30))
         payload = framing.parse_frame(self.writes()[0]).payload
         self.assertEqual(len(payload), hc.NAME_LEN)

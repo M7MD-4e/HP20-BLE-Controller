@@ -1,7 +1,7 @@
-"""日志目录统一：`atk_hp20` 的遮蔽副本已删，落盘位置与 cwd 无关，旧目录有提示。
+"""Logs folder unified: the shadowing copy in `atk_hp20` is gone, the location doesn't depend on cwd, and an old folder gets a hint.
 
-修复前：`atk_hp20.py` 在 148 行重新定义 `default_logs_dir`（= `os.getcwd()/logs`），
-遮蔽了 `logs.py` 的版本（= 程序目录的上级/logs）——改名启动方式就换一个日志目录。
+Before the fix: `atk_hp20.py` redefined `default_logs_dir` at line 148 (= `os.getcwd()/logs`),
+shadowing the `logs.py` version (= parent of the program folder/logs), so each way of starting it used a different logs folder.
 """
 import os
 import tempfile
@@ -14,10 +14,10 @@ import logs
 class TestSingleImplementation(unittest.TestCase):
     def test_atk_hp20_no_longer_shadows_logs(self):
         self.assertIs(app_mod.default_logs_dir, logs.default_logs_dir,
-                      "atk_hp20 里不能再有第二份 default_logs_dir")
+                      "atk_hp20 must not have a second default_logs_dir")
 
     def test_dir_is_program_dir_not_cwd(self):
-        """从任意 cwd 启动都落在同一处（双击 / 快捷方式 / 命令行一致）。"""
+        """Starting from any cwd lands in the same place (double-click / shortcut / command line agree)."""
         expected = logs.default_logs_dir()
         old_cwd = os.getcwd()
         tmp = tempfile.mkdtemp(prefix="hp20_cwd_")
@@ -27,13 +27,13 @@ class TestSingleImplementation(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
         self.assertTrue(expected.endswith("logs"))
-        # 结构断言：logs 与 winapp 包同级的兄弟目录（不写死仓库目录名）
+        # structural assertion: logs is a sibling of the winapp package (repo folder name not hard-coded)
         winapp_dir = os.path.dirname(os.path.abspath(logs.__file__))
         self.assertEqual(os.path.dirname(expected), os.path.dirname(winapp_dir))
 
 
 class TestFrozenLogsDir(unittest.TestCase):
-    """打包成 exe 后（sys.frozen）日志要落在 exe 同级的 logs/，而不是去猜 winapp 在哪。"""
+    """When packaged as an exe (sys.frozen), logs go to logs/ next to the exe instead of guessing where winapp is."""
 
     def test_frozen_uses_exe_directory(self):
         import sys as _sys
@@ -78,7 +78,7 @@ class TestLegacyHint(unittest.TestCase):
         self.assertIsNotNone(hint)
         self.assertIn(old, hint)
         self.assertIn(self.new_dir, hint)
-        self.assertTrue(hint.startswith("发现旧日志目录"))
+        self.assertTrue(hint.startswith("Found old logs folder"))
 
     def test_same_dir_no_hint(self):
         old = os.path.join(self.cwd, "logs")
@@ -92,7 +92,7 @@ def _app_or_skip(test, patch_hint=None):
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        test.skipTest(f"没有可用显示: {exc}")
+        test.skipTest(f"no display available: {exc}")
         return None, None
     opts = app_mod.build_parser().parse_args(["--sim"])
     original_auto = app_mod.should_auto_connect
@@ -110,7 +110,7 @@ def _app_or_skip(test, patch_hint=None):
 
 
 class TestStartupReportsLogDir(unittest.TestCase):
-    """验收要求：启动时把「实际使用的日志目录」打进日志/状态栏。"""
+    """Acceptance requirement: at startup, write "the logs folder actually used" to the log/status bar."""
 
     def setUp(self):
         self.root, self.app = _app_or_skip(self)
@@ -124,17 +124,17 @@ class TestStartupReportsLogDir(unittest.TestCase):
                 pass
 
     def test_startup_logs_real_directory(self):
-        self.assertIn("日志目录:", self.text)
+        self.assertIn("Logs folder:", self.text)
         self.assertIn(logs.default_logs_dir(), self.text)
 
 
 class TestStartupLegacyHint(unittest.TestCase):
     def test_hint_is_logged_when_present(self):
-        root, app = _app_or_skip(self, patch_hint=lambda _d: "发现旧日志目录 OLD，新日志写入 NEW")
+        root, app = _app_or_skip(self, patch_hint=lambda _d: "Found old logs folder OLD; new logs are written to NEW")
         try:
             self.assertIsNotNone(app)
             text = app.raw_text.get("1.0", "end")
-            self.assertIn("发现旧日志目录 OLD，新日志写入 NEW", text)
+            self.assertIn("Found old logs folder OLD; new logs are written to NEW", text)
         finally:
             if app is not None:
                 try:
